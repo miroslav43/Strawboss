@@ -11,6 +11,7 @@ import { PageHeader } from '@/components/layout/PageHeader';
 import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import type { TrackRoute } from '@/components/tracks/TracksMap';
+import { DateTimeInput } from '@/components/shared/DateInput';
 
 const TracksMap = dynamicImport(
   () => import('@/components/tracks/TracksMap').then((m) => ({ default: m.TracksMap })),
@@ -347,19 +348,17 @@ export default function TracksPage() {
           <>
             <label className="flex flex-col gap-1">
               <span className="text-xs text-neutral-500">{t('tracks.from')}</span>
-              <input
-                type="datetime-local"
+              <DateTimeInput
                 value={customFrom}
-                onChange={(e) => setCustomFrom(e.target.value)}
+                onChange={setCustomFrom}
                 className={selectCls}
               />
             </label>
             <label className="flex flex-col gap-1">
               <span className="text-xs text-neutral-500">{t('tracks.to')}</span>
-              <input
-                type="datetime-local"
+              <DateTimeInput
                 value={customTo}
-                onChange={(e) => setCustomTo(e.target.value)}
+                onChange={setCustomTo}
                 className={selectCls}
               />
             </label>

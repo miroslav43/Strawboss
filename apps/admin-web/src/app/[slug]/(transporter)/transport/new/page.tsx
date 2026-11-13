@@ -28,6 +28,7 @@ import { SelectedContactsChips } from '@/app/[slug]/request/[beneficiarySlug]/Se
 import type { RecordKind } from '@/app/[slug]/request/[beneficiarySlug]/BeneficiaryRecordModal';
 import { TransporterRecordModal } from './TransporterRecordModal';
 import { TransporterRecordDeleteDialog } from './TransporterRecordDeleteDialog';
+import { DateInput } from '@/components/shared/DateInput';
 
 const inputCls =
   'w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-[15px] text-bark ' +
@@ -565,20 +566,18 @@ export default function TransporterNewRequestPage() {
                   </select>
                 </Field>
                 <Field label={t('beneficiaryPortal.neededDate')} required>
-                  <input
-                    type="date"
+                  <DateInput
                     className={inputCls}
                     required
                     value={form.neededDate}
-                    onChange={(e) => patch({ neededDate: e.target.value })}
+                    onChange={(v) => patch({ neededDate: v })}
                   />
                 </Field>
                 <Field label={t('transporter.form.unloadingDate')} optional>
-                  <input
-                    type="date"
+                  <DateInput
                     className={inputCls}
                     value={form.unloadingDate}
-                    onChange={(e) => patch({ unloadingDate: e.target.value })}
+                    onChange={(v) => patch({ unloadingDate: v })}
                   />
                 </Field>
                 <Field label={t('beneficiaryPortal.destinationLocality')} optional>

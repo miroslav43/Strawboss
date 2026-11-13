@@ -1,9 +1,9 @@
 'use client';
 
-import { Calendar } from 'lucide-react';
 import { useI18n } from '@/lib/i18n';
 import { useLocaleFormat } from '@/lib/use-locale-format';
 import { cn } from '@/lib/utils';
+import { DateInput } from '@/components/shared/DateInput';
 import { todayInRomania, tomorrowInRomania } from '@/lib/date';
 
 interface DayNavigatorProps {
@@ -52,15 +52,12 @@ export function DayNavigator({ selectedDate, onDateChange }: DayNavigatorProps) 
         </button>
       </div>
 
-      <div className="flex items-center gap-2">
-        <Calendar className="h-4 w-4 text-neutral-400" />
-        <input
-          type="date"
-          value={selectedDate}
-          onChange={(e) => onDateChange(e.target.value)}
-          className="rounded-md border border-neutral-200 bg-white px-3 py-1.5 text-sm text-neutral-700 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-        />
-      </div>
+      <DateInput
+        value={selectedDate}
+        onChange={(d) => d && onDateChange(d)}
+        clearable={false}
+        className="rounded-md border border-neutral-200 bg-white px-3 py-1.5 text-sm text-neutral-700 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+      />
 
       <span className="text-sm text-neutral-500">
         {t('tasks.planningFor')}{' '}

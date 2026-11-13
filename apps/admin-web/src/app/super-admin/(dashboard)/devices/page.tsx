@@ -36,6 +36,7 @@ import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { normalizeList } from '@/lib/normalize-api-list';
 import { DevicePresenceDot } from '@/components/shared/DevicePresenceDot';
+import { DateTimeInput } from '@/components/shared/DateInput';
 
 // ── Shared CSS atoms ──────────────────────────────────────────────────────────
 
@@ -876,10 +877,9 @@ function PushUpdateModal({
 
           {/* Schedule */}
           <FormField label={t('superAdmin.devices.pushModal.scheduleLabel')}>
-            <input
-              type="datetime-local"
+            <DateTimeInput
               value={scheduledLocal}
-              onChange={(e) => setScheduledLocal(e.target.value)}
+              onChange={setScheduledLocal}
               className={inputCls}
             />
             <p className="mt-1 text-xs text-neutral-400">

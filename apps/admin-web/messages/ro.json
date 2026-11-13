@@ -15,6 +15,14 @@
     "error": "Ceva nu a mers bine.",
     "back": "Înapoi"
   },
+  "datePicker": {
+    "today": "Azi",
+    "clear": "Șterge",
+    "prevMonth": "Luna anterioară",
+    "nextMonth": "Luna următoare",
+    "placeholder": "zz.ll.aaaa",
+    "time": "Ora"
+  },
   "fuelLogs": {
     "dateFrom": "De la",
     "dateTo": "Până la",

@@ -15,6 +15,14 @@
     "error": "Something went wrong.",
     "back": "Back"
   },
+  "datePicker": {
+    "today": "Today",
+    "clear": "Clear",
+    "prevMonth": "Previous month",
+    "nextMonth": "Next month",
+    "placeholder": "dd.mm.yyyy",
+    "time": "Time"
+  },
   "fuelLogs": {
     "dateFrom": "From",
     "dateTo": "To",

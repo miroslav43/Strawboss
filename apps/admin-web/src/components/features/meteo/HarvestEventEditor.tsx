@@ -14,6 +14,7 @@ import type { MeteoHarvestEvent, SwathType } from '@strawboss/types';
 import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { fromLocalInput, toLocalInput } from './format';
+import { DateTimeInput } from '@/components/shared/DateInput';
 
 const SWATH_TYPES: SwathType[] = ['narrow', 'wide', 'turned'];
 const MAX_AGE_MS = 28 * 24 * 3_600_000;
@@ -156,11 +157,10 @@ export function HarvestEventEditor({
           )}
           <label className="block text-sm">
             <span className="mb-1 block font-medium text-neutral-700">{t('meteo.event.harvestedAt')}</span>
-            <input
-              type="datetime-local"
+            <DateTimeInput
               value={when}
               max={toLocalInput(new Date())}
-              onChange={(e) => setWhen(e.target.value)}
+              onChange={setWhen}
               required
               className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm"
             />

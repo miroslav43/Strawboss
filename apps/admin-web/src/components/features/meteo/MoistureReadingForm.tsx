@@ -7,6 +7,7 @@ import type { MeteoMoistureReading, MoistureReadingKind } from '@strawboss/types
 import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { fromLocalInput, toLocalInput, useMeteoFormat } from './format';
+import { DateTimeInput } from '@/components/shared/DateInput';
 
 const KINDS: MoistureReadingKind[] = ['swath', 'bale'];
 
@@ -73,12 +74,11 @@ export function MoistureReadingForm({
         </label>
         <label className="block text-sm">
           <span className="mb-1 block font-medium text-neutral-700">{t('meteo.reading.measuredAt')}</span>
-          <input
-            type="datetime-local"
+          <DateTimeInput
             required
             value={when}
             max={toLocalInput(new Date())}
-            onChange={(e) => setWhen(e.target.value)}
+            onChange={setWhen}
             className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm"
           />
         </label>

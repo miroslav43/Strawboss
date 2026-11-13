@@ -47,6 +47,7 @@ import type {
 import { apiClient } from '@/lib/api';
 import { DevicePresenceDot } from '@/components/shared/DevicePresenceDot';
 import { useI18n } from '@/lib/i18n';
+import { DateInput } from '@/components/shared/DateInput';
 
 // ── OTA state badge ───────────────────────────────────────────────────────────
 
@@ -269,10 +270,9 @@ function LogViewer({ deviceId }: { deviceId: string }) {
           ))}
         </div>
 
-        <input
-          type="date"
+        <DateInput
           value={date}
-          onChange={(e) => setDate(e.target.value)}
+          onChange={setDate}
           className="rounded-lg border border-neutral-200 px-3 py-1.5 text-xs text-neutral-700 focus:border-neutral-500 focus:outline-none"
         />
 

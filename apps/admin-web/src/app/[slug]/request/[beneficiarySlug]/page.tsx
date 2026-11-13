@@ -28,6 +28,7 @@ import { BeneficiarySavedSelect } from './BeneficiarySavedSelect';
 import { BeneficiaryRecordModal, type RecordKind } from './BeneficiaryRecordModal';
 import { BeneficiaryRecordDeleteDialog } from './BeneficiaryRecordDeleteDialog';
 import { SelectedContactsChips } from './SelectedContactsChips';
+import { DateInput } from '@/components/shared/DateInput';
 
 const TRACTOR = '/brand/strawboss-tractor.svg';
 
@@ -876,12 +877,11 @@ export default function BeneficiaryPortalPage() {
                     </select>
                   </Field>
                   <Field label={t('beneficiaryPortal.neededDate')} required>
-                    <input
-                      type="date"
+                    <DateInput
                       className={inputCls}
                       required
                       value={form.neededDate}
-                      onChange={(e) => patch({ neededDate: e.target.value })}
+                      onChange={(v) => patch({ neededDate: v })}
                     />
                   </Field>
                   {/* Where the truck must arrive. Without this the dispatcher sees

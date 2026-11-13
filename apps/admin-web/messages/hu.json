@@ -15,6 +15,14 @@
     "error": "Hiba történt.",
     "back": "Vissza"
   },
+  "datePicker": {
+    "today": "Ma",
+    "clear": "Törlés",
+    "prevMonth": "Előző hónap",
+    "nextMonth": "Következő hónap",
+    "placeholder": "nn.hh.éééé",
+    "time": "Idő"
+  },
   "fuelLogs": {
     "dateFrom": "Ettől",
     "dateTo": "Eddig",

@@ -10,6 +10,7 @@ import { SectionHeader } from '@/components/shared/SectionHeader';
 import { TripList } from '@/components/features/trips/TripList';
 import { AuxTripSection } from '@/components/features/trips/AuxTripSection';
 import { SearchInput } from '@/components/shared/SearchInput';
+import { DateInput } from '@/components/shared/DateInput';
 import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { useIsDispatcher } from '@/hooks/useIsDispatcher';
@@ -90,18 +91,16 @@ export default function TripsPage() {
           onChange={setSearch}
           placeholder={t('trips.searchPlaceholder')}
         />
-        <input
-          type="date"
+        <DateInput
           value={dateFrom}
-          onChange={(e) => setDateFrom(e.target.value)}
+          onChange={setDateFrom}
           className={inputCls}
           aria-label={t('fuelLogs.dateFrom')}
         />
         <span className="text-xs text-neutral-400">{t('trips.dateTo')}</span>
-        <input
-          type="date"
+        <DateInput
           value={dateTo}
-          onChange={(e) => setDateTo(e.target.value)}
+          onChange={setDateTo}
           className={inputCls}
           aria-label={t('trips.dateTo')}
         />

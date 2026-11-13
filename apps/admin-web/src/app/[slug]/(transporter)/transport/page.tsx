@@ -24,6 +24,7 @@ import { qualityLabelKey } from '@/components/features/trip-requests/labels';
 import { ComandaModal } from './ComandaModal';
 import { TransporterDeleteTripDialog } from './TransporterDeleteTripDialog';
 import { ExportButton } from '@/components/shared/ExportButton';
+import { DateInput } from '@/components/shared/DateInput';
 
 const inputCls =
   'rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm text-neutral-700 ' +
@@ -197,17 +198,15 @@ export default function TransporterTripsPage() {
           onChange={setSearch}
           placeholder={t('transporter.searchPlaceholder')}
         />
-        <input
-          type="date"
+        <DateInput
           value={dateFrom}
-          onChange={(e) => setDateFrom(e.target.value)}
+          onChange={setDateFrom}
           className={inputCls}
           aria-label={t('fuelLogs.dateFrom')}
         />
-        <input
-          type="date"
+        <DateInput
           value={dateTo}
-          onChange={(e) => setDateTo(e.target.value)}
+          onChange={setDateTo}
           className={inputCls}
           aria-label={t('trips.dateTo')}
         />

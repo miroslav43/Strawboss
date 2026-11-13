@@ -24,6 +24,7 @@ import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { normalizeList } from '@/lib/normalize-api-list';
 import { romaniaDateString, addDays } from '@/lib/date';
+import { DateTimeInput } from '@/components/shared/DateInput';
 
 // ── Raw backend row (snake_case; the `SELECT *` endpoint does not camelCase) ──
 interface FuelLogRow {
@@ -600,10 +601,9 @@ function FuelFields({
   return (
     <>
       <Field label={t('machineDetail.fuelDate')} required>
-        <input
-          type="datetime-local"
+        <DateTimeInput
           value={form.loggedAt}
-          onChange={(e) => onChange({ loggedAt: e.target.value })}
+          onChange={(v) => onChange({ loggedAt: v })}
           className={inputCls}
           required
         />

@@ -17,6 +17,7 @@ import { CropType } from '@strawboss/types';
 import type { PortalInfo, CreateTripRequestDto } from '@strawboss/types';
 import { useI18n, normalizeUiLocale, STORAGE_KEY } from '@/lib/i18n';
 import { LangToggle } from '@/components/shared/LangToggle';
+import { DateInput } from '@/components/shared/DateInput';
 
 const TRACTOR = '/brand/strawboss-tractor.svg';
 
@@ -551,12 +552,11 @@ export default function RequestPortalPage() {
                     />
                   </Field>
                   <Field label={t('portal.neededDate')} required>
-                    <input
-                      type="date"
+                    <DateInput
                       className={inputCls}
                       required
                       value={form.neededDate}
-                      onChange={(e) => patch({ neededDate: e.target.value })}
+                      onChange={(v) => patch({ neededDate: v })}
                     />
                   </Field>
                   <div className="sm:col-span-2">

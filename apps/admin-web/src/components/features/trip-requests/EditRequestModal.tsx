@@ -10,6 +10,7 @@ import {
   ApiError,
 } from '@strawboss/api';
 import type { TripRequest, DeliveryDestination, Parcel } from '@strawboss/types';
+import { DateInput } from '@/components/shared/DateInput';
 import { RequestStatus, CropType } from '@strawboss/types';
 import type { UpdateTripRequestInput } from '@strawboss/validation';
 import { apiClient } from '@/lib/api';
@@ -203,10 +204,12 @@ export function EditRequestModal({
     };
   }, []);
 
-  const set = (k: TextKey) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+  const setValue = (k: TextKey) => (v: string) => {
     setNoChanges(false);
-    setForm((f) => ({ ...f, [k]: e.target.value }));
+    setForm((f) => ({ ...f, [k]: v }));
   };
+  const set = (k: TextKey) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+    setValue(k)(e.target.value);
 
   const destTouched =
     form.destinationLocality.trim() !== (request.destinationLocality ?? '').trim() ||
@@ -394,10 +397,10 @@ export function EditRequestModal({
                   the planner never reads needed_date — the day the truck actually
                   works is task_assignments.assignment_date, set on the truck board. */}
               <Field label={t('tripRequests.colNeededDate')} hint={t('tripRequests.editNeededDateHint')}>
-                <input type="date" value={form.neededDate} onChange={set('neededDate')} className={inputCls} />
+                <DateInput value={form.neededDate} onChange={setValue('neededDate')} className={inputCls} />
               </Field>
               <Field label={t('tripRequests.unloadingDate')}>
-                <input type="date" value={form.unloadingDate} onChange={set('unloadingDate')} className={inputCls} />
+                <DateInput value={form.unloadingDate} onChange={setValue('unloadingDate')} className={inputCls} />
               </Field>
               <Field label={t('tripRequests.notes')}>
                 <input value={form.notes} onChange={set('notes')} className={inputCls} />

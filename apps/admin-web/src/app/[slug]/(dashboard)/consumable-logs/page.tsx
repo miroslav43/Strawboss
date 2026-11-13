@@ -12,6 +12,7 @@ import { apiClient } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { normalizeList } from '@/lib/normalize-api-list';
 import { romaniaDateString } from '@/lib/date';
+import { DateInput } from '@/components/shared/DateInput';
 
 /** Raw backend row shape (controller returns SQL results as-is). */
 interface ConsumableLogRow {
@@ -134,10 +135,9 @@ export default function ConsumableLogsPage() {
           <label className="mb-1 block text-xs font-medium text-neutral-600">
             {t('fuelLogs.dateFrom')}
           </label>
-          <input
-            type="date"
+          <DateInput
             value={dateFrom}
-            onChange={(e) => setDateFrom(e.target.value)}
+            onChange={setDateFrom}
             className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -145,10 +145,9 @@ export default function ConsumableLogsPage() {
           <label className="mb-1 block text-xs font-medium text-neutral-600">
             {t('fuelLogs.dateTo')}
           </label>
-          <input
-            type="date"
+          <DateInput
             value={dateTo}
-            onChange={(e) => setDateTo(e.target.value)}
+            onChange={setDateTo}
             className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm"
           />
         </div>

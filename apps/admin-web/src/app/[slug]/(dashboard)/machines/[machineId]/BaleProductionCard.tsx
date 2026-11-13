@@ -15,6 +15,7 @@ import { useI18n } from '@/lib/i18n';
 import { normalizeList } from '@/lib/normalize-api-list';
 import { todayInRomania } from '@/lib/date';
 import { FarmParcelCascade } from '@/components/features/tasks/machine-plan/FarmParcelCascade';
+import { DateInput } from '@/components/shared/DateInput';
 
 // The map picker mounts a Leaflet map — load it client-side only.
 const ParcelMapModal = dynamicImport(
@@ -252,10 +253,9 @@ export function BaleProductionCard({ machineId }: { machineId: string }) {
             <label className="mb-1 block text-xs font-medium text-neutral-600">
               {t('machineDetail.baleProduction.date')}
             </label>
-            <input
-              type="date"
+            <DateInput
               value={date}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={setDate}
               className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
             />
           </div>
