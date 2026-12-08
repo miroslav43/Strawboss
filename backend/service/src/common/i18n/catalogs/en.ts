@@ -43,6 +43,10 @@ export const en = {
     accountNotFound: 'Account does not exist or was deleted',
     /** auth.guard.ts — the JWT verifies but the account was deactivated. */
     accountInactive: 'Account inactive',
+    /** auth.guard.ts — Supabase's signing keys (JWKS) could not be fetched in
+     *  time, so the token could not be checked either way. Sent with a 503,
+     *  never a 401, so clients don't refresh/log out for a server-side fault. */
+    authUnavailable: 'Sign-in is temporarily unavailable. Try again in a few seconds.',
     /** trip-requests.service.ts updateAuxRequest — the aux transport has already
      *  started loading, or is finished/cancelled, so its data can no longer be
      *  corrected in place. The admin UI greys the pencil for the same stages,
@@ -219,7 +223,8 @@ export const en = {
       subject: 'StrawBoss weather alerts: {count}',
       intro: 'These weather alerts were issued for your parcels:',
       line: '{type} ({severity}) — {parcels} parcel(s), peak {value} on {when}',
-      footer: 'You receive this email because weather alert emails are enabled in the Meteo settings.',
+      footer:
+        'You receive this email because weather alert emails are enabled in the Meteo settings.',
     },
   },
   /**

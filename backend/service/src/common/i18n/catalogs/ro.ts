@@ -39,6 +39,7 @@ export const ro: CatalogShape<typeof en> = {
     seasonClosed: 'Sezonul {year} este închis. Înregistrarea nu mai poate fi salvată.',
     accountNotFound: 'Cont inexistent sau șters',
     accountInactive: 'Cont inactiv',
+    authUnavailable: 'Autentificare temporar indisponibilă. Încearcă din nou în câteva secunde.',
     stageNotEditable:
       'Această cursă a început deja sau este finalizată și nu mai poate fi modificată.',
     stageChangedMidEdit: 'Cursa a intrat în încărcare între timp. Reîncarcă pagina.',
@@ -180,7 +181,8 @@ export const ro: CatalogShape<typeof en> = {
       subject: 'Alerte meteo StrawBoss: {count}',
       intro: 'Pentru parcelele tale au fost emise următoarele alerte meteo:',
       line: '{type} ({severity}) — {parcels} parcele, vârf {value} pe {when}',
-      footer: 'Primești acest e-mail pentru că alertele meteo prin e-mail sunt activate în setările Meteo.',
+      footer:
+        'Primești acest e-mail pentru că alertele meteo prin e-mail sunt activate în setările Meteo.',
     },
   },
   /**

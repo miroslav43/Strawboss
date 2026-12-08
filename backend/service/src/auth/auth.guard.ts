@@ -2,6 +2,8 @@ import {
   CanActivate,
   ExecutionContext,
   Injectable,
+  Logger,
+  ServiceUnavailableException,
   UnauthorizedException,
   SetMetadata,
 } from '@nestjs/common';
@@ -19,6 +21,13 @@ import {
 } from '@strawboss/types';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { FeaturesService } from '../features/features.service';
+import {
+  boundedJwksFetch,
+  DeadlineExceededError,
+  JWKS_FETCH_TIMEOUT_MS,
+  JWKS_VERIFY_DEADLINE_MS,
+  withDeadline,
+} from './jwks-fetch';
 
 export const IS_PUBLIC_KEY = 'isPublic';
 export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
@@ -92,7 +101,14 @@ export interface RequestUser {
 
 @Injectable()
 export class AuthGuard implements CanActivate {
-  /** Cached JWKS fetcher for the current Supabase project (ECC / RS256 keys). */
+  private readonly logger = new Logger(AuthGuard.name);
+
+  /**
+   * Cached JWKS fetcher for the current Supabase project (ECC / RS256 keys).
+   * Reset to null when a verification overruns its deadline, so the next
+   * request starts a fresh download instead of joining a stuck one — see
+   * jwks-fetch.ts for the incident this guards against.
+   */
   private jwks: ReturnType<typeof jose.createRemoteJWKSet> | null = null;
 
   /** TTL (ms) for the per-instance user-context cache below. */
@@ -285,13 +301,37 @@ export class AuthGuard implements CanActivate {
         if (!this.jwks) {
           this.jwks = jose.createRemoteJWKSet(
             new URL(`${supabaseUrl}/auth/v1/.well-known/jwks.json`),
+            {
+              timeoutDuration: JWKS_FETCH_TIMEOUT_MS,
+              [jose.customFetch]: boundedJwksFetch(JWKS_FETCH_TIMEOUT_MS),
+            },
           );
         }
-        ({ payload } = await jose.jwtVerify(token, this.jwks, {
-          algorithms: ['ES256', 'RS256'],
-          issuer: acceptedIssuers,
-          audience: EXPECTED_AUDIENCE,
-        }));
+        try {
+          ({ payload } = await withDeadline(
+            jose.jwtVerify(token, this.jwks, {
+              algorithms: ['ES256', 'RS256'],
+              issuer: acceptedIssuers,
+              audience: EXPECTED_AUDIENCE,
+            }),
+            JWKS_VERIFY_DEADLINE_MS,
+            'JWKS jwtVerify',
+          ));
+        } catch (err) {
+          // The signing keys could not be obtained in time. That says nothing
+          // about the token, so it is a 503, not a 401: a 401 makes every
+          // client force a token refresh and retry, for a fault on our side.
+          if (err instanceof DeadlineExceededError || err instanceof jose.errors.JWKSTimeout) {
+            this.jwks = null;
+            this.logger.warn(`JWKS unavailable, key set reset: ${err.message}`);
+            throw new ServiceUnavailableException({
+              error: 'Service Unavailable',
+              message: 'Autentificare temporar indisponibilă',
+              i18nKey: 'errors.authUnavailable',
+            });
+          }
+          throw err;
+        }
       }
 
       // Role lives in app_metadata for ECC tokens, or at the root for legacy tokens.
@@ -378,6 +418,8 @@ export class AuthGuard implements CanActivate {
       // Surface our own auth-rejection reasons untouched so clients can
       // distinguish "inactive" from "bad token".
       if (err instanceof UnauthorizedException) throw err;
+      // Keys unavailable is not a bad token — keep the 503 (see the JWKS branch).
+      if (err instanceof ServiceUnavailableException) throw err;
       throw new UnauthorizedException('Invalid or expired token');
     }
   }
