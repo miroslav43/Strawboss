@@ -313,7 +313,15 @@ const MAX_PUSH_MUTATIONS = 100;
  * instead. Re-delivered rows are harmless: the phone upserts by id and its cursor
  * only ever moves forward (MAX). 0 disables. Tunable without a redeploy.
  */
-const SYNC_SKEW_WINDOW = clampInt(Number(process.env.STRAWBOSS_SYNC_SKEW_WINDOW), 200, 5000, 0);
+const SYNC_SKEW_WINDOW = clampInt(
+  // Empty = not set (Number('') would be 0 = window disabled).
+  process.env.STRAWBOSS_SYNC_SKEW_WINDOW?.trim()
+    ? Number(process.env.STRAWBOSS_SYNC_SKEW_WINDOW)
+    : undefined,
+  200,
+  5000,
+  0,
+);
 
 /**
  * Foreign-key columns whose value must belong to the caller's organization.

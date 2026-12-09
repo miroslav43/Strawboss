@@ -124,7 +124,14 @@ const BOOT_BACKFILL_DAYS = clampInt(
  * The link-freshness checks (LINK_FRESH_SQL), the admin link info and the
  * resend endpoint all read this one constant, so they stay consistent.
  */
-const CMR_LINK_TTL_DAYS = clampInt(Number(process.env.CMR_LINK_TTL_DAYS), 120, 365, 1);
+const CMR_LINK_TTL_DAYS = clampInt(
+  // An EMPTY value (a stack `${VAR:-}` passthrough) means "not set" — Number('') is 0,
+  // which the clamp would turn into a 1-day TTL and expire the whole backlog.
+  process.env.CMR_LINK_TTL_DAYS?.trim() ? Number(process.env.CMR_LINK_TTL_DAYS) : undefined,
+  120,
+  365,
+  1,
+);
 
 /**
  * Upper bound on how long a state transition waits for the CMR job to be queued
