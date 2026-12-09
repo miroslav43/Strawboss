@@ -3,6 +3,9 @@ import { geoPointSchema } from '../helpers/geo.js';
 import { isoDateSchema } from '../helpers/iso-date.js';
 import { uuidSchema } from '../helpers/uuid.js';
 import { signatureUrlSchema } from '../helpers/signature-url.js';
+// Phone fields store the E.164 form when the input can be normalized (N01) and never
+// reject what the old `string().min(4).max(40)` accepted.
+import { phoneFieldSchema } from '../helpers/phone-normalize.js';
 import { cropTypeSchema } from './parcel.schema.js';
 
 /** 4-digit portal access code. */
@@ -15,7 +18,7 @@ export const portalCodeSchema = z.string().regex(/^\d{4}$/, 'Code must be exactl
 export const createTripRequestSchema = z.object({
   // who is requesting
   requesterName: z.string().min(1).max(120),
-  requesterPhone: z.string().min(4).max(40),
+  requesterPhone: phoneFieldSchema,
   requesterEmail: z.string().email().max(160),
   companyName: z.string().min(1).max(160),
   companyAddress: z.string().min(1).max(300),
@@ -26,7 +29,7 @@ export const createTripRequestSchema = z.object({
   truckCapacityTons: z.number().positive().max(1000),
   // their driver (no app account)
   driverName: z.string().min(1).max(120),
-  driverPhone: z.string().min(4).max(40),
+  driverPhone: phoneFieldSchema,
   driverEmail: z.string().email().max(160).nullable().optional(),
   // the ask
   cropType: cropTypeSchema,
@@ -42,7 +45,7 @@ export type CreateTripRequestInput = z.infer<typeof createTripRequestSchema>;
 export const createBeneficiaryRequestSchema = z.object({
   // who is requesting (contact person)
   requesterName: z.string().min(1).max(120),
-  requesterPhone: z.string().min(4).max(40),
+  requesterPhone: phoneFieldSchema,
   requesterEmail: z.string().email().max(160).nullable().optional(),
   // their truck
   truckRegistrationPlate: z.string().min(1).max(40),
@@ -54,7 +57,7 @@ export const createBeneficiaryRequestSchema = z.object({
   transporterAddress: z.string().max(300).nullable().optional(),
   // their driver (no app account)
   driverName: z.string().min(1).max(120),
-  driverPhone: z.string().min(4).max(40),
+  driverPhone: phoneFieldSchema,
   driverEmail: z.string().email().max(160).nullable().optional(),
   // the ask — the beneficiary portal captures a quality grade + date + destination
   // + notes. cropType / tonsRequested were dropped from the form and stay optional
@@ -209,7 +212,7 @@ export const updateTripRequestSchema = z
   .object({
     // who is requesting
     requesterName: z.string().min(1).max(120),
-    requesterPhone: z.string().min(4).max(40),
+    requesterPhone: phoneFieldSchema,
     requesterEmail: z.string().email().max(160).nullable(),
     companyName: z.string().min(1).max(160).nullable(),
     companyAddress: z.string().max(300).nullable(),
@@ -226,7 +229,7 @@ export const updateTripRequestSchema = z
     transporterAddress: z.string().max(300).nullable(),
     // their driver — cascaded onto the live trip's external_driver_* columns
     driverName: z.string().min(1).max(120),
-    driverPhone: z.string().min(4).max(40),
+    driverPhone: phoneFieldSchema,
     driverEmail: z.string().email().max(160).nullable(),
     // the ask
     cropType: cropTypeSchema.nullable(),
@@ -261,4 +264,3 @@ export const updateTripRequestSchema = z
     message: 'at least one field must be provided',
   });
 export type UpdateTripRequestInput = z.infer<typeof updateTripRequestSchema>;
-

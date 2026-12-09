@@ -1,3 +1,6 @@
+/** Hard deadline for one Resend call (F06). fetch() has no default timeout of its own. */
+export const RESEND_TIMEOUT_MS = 10_000;
+
 export interface ResendSendResult {
   ok: boolean;
   providerId?: string;
@@ -41,6 +44,11 @@ export async function postResendEmail(
             }))
           : undefined,
       }),
+      // F06: bound the whole exchange (connect + headers + body). A stalled Resend call
+      // used to hold a message-send worker slot / a public request until undici's ~5 min
+      // default. NB: a timeout is ambiguous (the email may still have gone out) — the
+      // row is marked failed and a manual retry can duplicate, which beats hanging.
+      signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
     });
     if (!res.ok) {
       return { ok: false, error: `Resend ${res.status}: ${(await res.text()).slice(0, 300)}` };
@@ -48,6 +56,9 @@ export async function postResendEmail(
     const json = (await res.json()) as { id?: string };
     return { ok: true, providerId: json.id };
   } catch (err) {
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      return { ok: false, error: `Resend timeout after ${RESEND_TIMEOUT_MS} ms` };
+    }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }

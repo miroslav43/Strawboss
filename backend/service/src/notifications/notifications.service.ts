@@ -9,6 +9,22 @@ import { ReconciliationService } from '../reconciliation/reconciliation.service'
 import { AlertsService } from '../alerts/alerts.service';
 import { buildSimulatedPush, type SimulatePushEvent } from './simulate-push-templates';
 
+/** Hard deadline for one Expo push-API exchange (F06) — fetch() has no default timeout. */
+const EXPO_PUSH_TIMEOUT_MS = 10_000;
+
+/**
+ * Delivery verdict of one push (F143). `ok` = Expo accepted the message for at least one
+ * of the user's devices (an acceptance, not a delivery receipt). `deactivated` = how many
+ * `DeviceNotRegistered` tokens were switched off as a side effect.
+ */
+export interface PushResult {
+  ok: boolean;
+  sent: number;
+  failed: number;
+  deactivated: number;
+  error?: string;
+}
+
 @Injectable()
 export class NotificationsService {
   /** TTL (ms) for the per-instance recipient-locale cache below. */
@@ -158,24 +174,34 @@ export class NotificationsService {
     key: string,
     params?: Record<string, string | number>,
     data?: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<PushResult> {
     const locale = await this.localeForUser(userId);
     const title = tServer(locale, `${key}.title`, params);
     const body = tServer(locale, `${key}.body`, params);
-    await this.sendPushRaw(userId, title, body, data);
+    return this.sendPushRaw(userId, title, body, data);
   }
 
   /**
    * Send a push notification via Expo's push API, given an already-rendered
    * title/body. The single low-level funnel every push — localized or raw —
    * converges on; do not call the Expo API from anywhere else.
+   *
+   * Returns a delivery verdict (F143) instead of `void`: until now an HTTP error, a
+   * network failure and a per-token ticket error were all logged and then reported to
+   * the caller as success, so a caller that records "notified" (the meteo alert
+   * notifier stamps `notified_at`) recorded it for pushes that never left. Existing
+   * callers that ignore the return value are unaffected. `ok` means Expo accepted the
+   * message for at least one device; it is NOT a delivery receipt.
+   *
+   * Tokens Expo reports as `DeviceNotRegistered` (app uninstalled / token rotated) are
+   * deactivated so the same dead token stops being pushed on every event.
    */
   async sendPushRaw(
     userId: string,
     title: string,
     body: string,
     data?: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<PushResult> {
     // Fetch active tokens for this user
     const tokensResult = await this.drizzleProvider.db.execute(sql`
       SELECT token FROM device_push_tokens
@@ -188,7 +214,7 @@ export class NotificationsService {
         context: 'NotificationsService',
         userId,
       });
-      return;
+      return { ok: false, sent: 0, failed: 0, deactivated: 0, error: 'no active push tokens' };
     }
 
     // Android routes a backgrounded/killed notification to a channel by the
@@ -216,6 +242,9 @@ export class NotificationsService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(messages),
+        // F06: bound the whole exchange. Callers await this inside loops (the geofence
+        // check pushes per machine), so a stalled Expo call used to stall the loop.
+        signal: AbortSignal.timeout(EXPO_PUSH_TIMEOUT_MS),
       });
 
       const raw = await response.text();
@@ -227,27 +256,79 @@ export class NotificationsService {
           status: response.status,
           body: raw.slice(0, 2000),
         });
-        return;
+        return {
+          ok: false,
+          sent: 0,
+          failed: messages.length,
+          deactivated: 0,
+          error: `Expo HTTP ${response.status}`,
+        };
       }
 
       try {
         const parsed = JSON.parse(raw) as {
-          data?: Array<{ status?: string; message?: string; details?: unknown }>;
+          data?: Array<{ status?: string; message?: string; details?: { error?: string } }>;
         };
-        const errors = (parsed.data ?? []).filter((r) => r.status === 'error');
+        const tickets = parsed.data ?? [];
+        // Expo answers with one ticket per message, in the same order.
+        const errors: Array<{ message?: string; details?: unknown }> = [];
+        const deadTokens: string[] = [];
+        let sent = 0;
+        tickets.forEach((tk, i) => {
+          if (tk.status === 'error') {
+            errors.push({ message: tk.message, details: tk.details });
+            if (tk.details?.error === 'DeviceNotRegistered' && messages[i]) {
+              deadTokens.push(messages[i].to);
+            }
+          } else if (tk.status === 'ok') {
+            sent += 1;
+          }
+        });
+
         if (errors.length > 0) {
           this.winston.error('Expo push ticket error(s)', {
             context: 'NotificationsService',
             userId,
-            errors: errors.map((e) => ({
-              message: e.message,
-              details: e.details,
-            })),
+            errors,
             hint: 'Upload FCM credentials for this Expo project: https://docs.expo.dev/push-notifications/fcm-credentials/',
           });
         }
+
+        let deactivated = 0;
+        for (const token of deadTokens) {
+          try {
+            await this.drizzleProvider.db.execute(sql`
+              UPDATE device_push_tokens
+              SET is_active = false, updated_at = now()
+              WHERE token = ${token} AND is_active = true
+            `);
+            deactivated += 1;
+          } catch (err) {
+            this.winston.warn('Could not deactivate dead Expo push token', {
+              context: 'NotificationsService',
+              userId,
+              err: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        if (deactivated > 0) {
+          this.winston.log('flow', 'Deactivated unregistered Expo push token(s)', {
+            context: 'NotificationsService',
+            userId,
+            deactivated,
+          });
+        }
+
+        return {
+          ok: sent > 0,
+          sent,
+          failed: errors.length,
+          deactivated,
+          ...(sent === 0 ? { error: errors[0]?.message ?? 'Expo accepted no message' } : {}),
+        };
       } catch {
-        /* non-JSON body — ignore */
+        /* non-JSON body — Expo answered 2xx, treat as accepted */
+        return { ok: true, sent: messages.length, failed: 0, deactivated: 0 };
       }
     } catch (err) {
       this.winston.error('Expo push request error', {
@@ -255,6 +336,13 @@ export class NotificationsService {
         userId,
         err: err instanceof Error ? { message: err.message, stack: err.stack } : err,
       });
+      return {
+        ok: false,
+        sent: 0,
+        failed: messages.length,
+        deactivated: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 

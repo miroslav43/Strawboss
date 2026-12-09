@@ -5,8 +5,14 @@ import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { MessageChannel } from '@strawboss/types';
-import type { IMessagingService, SendEmailParams, SendSmsParams } from './messaging.tokens';
+import type {
+  IMessagingService,
+  MessageSendResult,
+  SendEmailParams,
+  SendSmsParams,
+} from './messaging.tokens';
 import { postResendEmail } from './resend-client';
+import { INVALID_PHONE_ERROR, normalizeRoPhone } from './phone';
 import { isFeatureEnabled, type FeatureKey } from '@strawboss/types';
 import { FeaturesService } from '../features/features.service';
 
@@ -74,7 +80,39 @@ export class ResendMessagingService implements IMessagingService {
     );
   }
 
-  async sendEmail(params: SendEmailParams): Promise<void> {
+  /**
+   * `metadata.dedupeSince` (epoch ms) — see SendEmailParams.metadata. True when a
+   * non-failed row for the same request / channel / kind / address already exists at or
+   * after that instant, i.e. an earlier attempt of the SAME job already handled this
+   * recipient (a row that failed only because the number is invalid also counts: it will
+   * never succeed, so re-inserting it on every attempt would just add noise).
+   */
+  private async alreadyHandled(
+    channel: MessageChannel,
+    kind: string,
+    to: string,
+    meta?: Record<string, unknown>,
+  ): Promise<boolean> {
+    const since = meta?.dedupeSince;
+    const requestId = this.requestOf(meta);
+    if (typeof since !== 'number' || !Number.isFinite(since) || !requestId) return false;
+    const rows = (await this.drizzleProvider.db.execute(
+      sql`SELECT 1 AS hit FROM outbound_messages
+          WHERE trip_request_id = ${requestId}::uuid
+            AND channel = ${channel}
+            AND kind = ${kind}
+            AND lower(to_address) = lower(${to})
+            AND (status <> 'failed' OR error = ${INVALID_PHONE_ERROR})
+            AND created_at >= to_timestamp(${since / 1000})
+          LIMIT 1`,
+    )) as unknown as { hit: number }[];
+    return rows.length > 0;
+  }
+
+  async sendEmail(params: SendEmailParams): Promise<MessageSendResult> {
+    if (await this.alreadyHandled(MessageChannel.email, params.kind, params.to, params.metadata)) {
+      return { ok: true, skipped: true };
+    }
     const orgId = this.orgOf(params.metadata);
     const id = await this.insertRow(
       MessageChannel.email,
@@ -85,7 +123,7 @@ export class ResendMessagingService implements IMessagingService {
 
     if (await this.channelDisabled(orgId, 'messaging.email')) {
       await this.markFailed(id, FEATURE_DISABLED_REASON);
-      return;
+      return { ok: false, id, error: FEATURE_DISABLED_REASON };
     }
 
     const key = this.config.get<string>('RESEND_API_KEY');
@@ -95,8 +133,9 @@ export class ResendMessagingService implements IMessagingService {
         context: 'ResendMessagingService',
         to: params.to,
       });
-      await this.markFailed(id, 'RESEND_API_KEY / RESEND_FROM not configured');
-      return;
+      const error = 'RESEND_API_KEY / RESEND_FROM not configured';
+      await this.markFailed(id, error);
+      return { ok: false, id, error };
     }
 
     const result = await postResendEmail(key, from, {
@@ -106,24 +145,51 @@ export class ResendMessagingService implements IMessagingService {
       text: params.body,
       attachments: params.attachments,
     });
-    if (result.ok) await this.markSent(id, result.providerId ?? null);
-    else await this.markFailed(id, result.error ?? 'unknown error');
+    if (result.ok) {
+      await this.markSent(id, result.providerId ?? null);
+      return { ok: true, id };
+    }
+    const error = result.error ?? 'unknown error';
+    await this.markFailed(id, error);
+    return { ok: false, id, error };
   }
 
-  async sendSms(params: SendSmsParams): Promise<void> {
+  async sendSms(params: SendSmsParams): Promise<MessageSendResult> {
     // SMS is delivered by the SIM-gateway app: persist as pending; the device
     // claims it on /fleet/checkin and reports back sent/failed.
+    //
+    // The recipient is normalized to E.164 HERE (N01): the gateway app only accepts
+    // `^\+?[0-9]{8,15}$`, and a number typed as "0722 123 456" used to reach the phone
+    // verbatim and come back as "Invalid phone number". A number that cannot be
+    // normalized never reaches the gateway at all — its row is written (so the monitor
+    // shows WHY) and marked failed immediately.
+    const to = normalizeRoPhone(params.to);
+    if (
+      await this.alreadyHandled(MessageChannel.sms, params.kind, to ?? params.to, params.metadata)
+    ) {
+      return { ok: true, skipped: true };
+    }
     const orgId = this.orgOf(params.metadata);
     const id = await this.insertRow(
       MessageChannel.sms,
-      { to: params.to, body: params.body, kind: params.kind },
+      { to: to ?? params.to, body: params.body, kind: params.kind },
       orgId,
       this.requestOf(params.metadata),
     );
 
     if (await this.channelDisabled(orgId, 'messaging.sms')) {
       await this.markFailed(id, FEATURE_DISABLED_REASON);
+      return { ok: false, id, error: FEATURE_DISABLED_REASON };
     }
+
+    if (!to) {
+      this.winston.warn(`[messaging] sms not queued — invalid phone number (${params.kind})`, {
+        context: 'ResendMessagingService',
+      });
+      await this.markFailed(id, INVALID_PHONE_ERROR);
+      return { ok: false, id, error: INVALID_PHONE_ERROR };
+    }
+    return { ok: true, id };
   }
 
   /*

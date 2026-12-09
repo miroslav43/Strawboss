@@ -12,6 +12,7 @@ import {
   type EmailAttachment,
 } from './messaging.tokens';
 import { messageTemplates } from './message-templates';
+import { normalizeRoPhone } from './phone';
 import { MessageKind, DEFAULT_LOCALE, isLocale, type Locale } from '@strawboss/types';
 import { signUploadUrl, UPLOADS_URL_PREFIX } from '../uploads/uploads-signing';
 import { resolveUploadsRoot } from '../uploads/uploads.service';
@@ -68,7 +69,15 @@ export class AvizNotificationService {
     ).replace(/\/$/, '');
   }
 
-  async dispatch(requestId: string, fileUrl: string): Promise<void> {
+  /**
+   * @param opts.dedupeSince enqueue time (epoch ms) of the BullMQ job running this
+   *   dispatch — a retried job skips recipients an earlier attempt already handled.
+   */
+  async dispatch(
+    requestId: string,
+    fileUrl: string,
+    opts: { dedupeSince?: number } = {},
+  ): Promise<void> {
     const reqRows = (await this.drizzleProvider.db.execute(
       sql`SELECT tr.requester_name, tr.requester_email, tr.requester_phone,
                  tr.driver_name, tr.driver_email, tr.driver_phone,
@@ -135,7 +144,8 @@ export class AvizNotificationService {
     };
     const addSms = (raw: string | null) => {
       if (!raw) return;
-      const key = raw.replace(/[\s\-()]/g, '');
+      // Dedupe on the NORMALIZED number (see TransportConfirmationProcessor).
+      const key = normalizeRoPhone(raw) ?? raw.replace(/[\s\-()]/g, '');
       if (!key || seenPhones.has(key)) return;
       seenPhones.add(key);
       smsRecipients.push(raw);
@@ -165,25 +175,46 @@ export class AvizNotificationService {
     // applies to them. The beneficiary carries its own locale (see
     // beneficiaries.locale) and is rendered per-recipient below instead.
 
+    // Per-recipient isolation: one failing recipient (a DB blip on its outbox INSERT) must
+    // not lose the ones after it. Failures are counted and re-thrown AFTER the loops so
+    // BullMQ can retry the job; `dedupeSince` makes that retry skip what already went out.
+    const sendMeta =
+      opts.dedupeSince !== undefined ? { ...meta, dedupeSince: opts.dedupeSince } : meta;
+    let failures = 0;
+    const guard = async (label: string, fn: () => Promise<unknown>) => {
+      try {
+        await fn();
+      } catch (err) {
+        failures += 1;
+        this.winston.error(`Aviz notification: ${label} failed`, {
+          context: 'AvizNotificationService',
+          requestId,
+          err: err instanceof Error ? { message: err.message } : String(err),
+        });
+      }
+    };
+
     // One email per distinct recipient (personalized greeting + PDF attachment).
     for (const r of emailRecipients) {
-      const tpl = messageTemplates[MessageKind.aviz_uploaded][r.locale]({
-        organizationName: orgName,
-        recipientName: r.name,
-        companyName: req.company_name,
-        truckRegistrationPlate: req.truck_registration_plate,
-        neededDate: req.needed_date,
-        downloadUrl,
-        logoUrl,
-      });
-      await this.messaging.sendEmail({
-        to: r.to,
-        subject: tpl.subject,
-        body: tpl.body,
-        html: tpl.html,
-        attachments,
-        kind: MessageKind.aviz_uploaded,
-        metadata: meta,
+      await guard('email', async () => {
+        const tpl = messageTemplates[MessageKind.aviz_uploaded][r.locale]({
+          organizationName: orgName,
+          recipientName: r.name,
+          companyName: req.company_name,
+          truckRegistrationPlate: req.truck_registration_plate,
+          neededDate: req.needed_date,
+          downloadUrl,
+          logoUrl,
+        });
+        await this.messaging.sendEmail({
+          to: r.to,
+          subject: tpl.subject,
+          body: tpl.body,
+          html: tpl.html,
+          attachments,
+          kind: MessageKind.aviz_uploaded,
+          metadata: sendMeta,
+        });
       });
     }
 
@@ -196,11 +227,13 @@ export class AvizNotificationService {
         downloadUrl,
       });
       for (const to of smsRecipients) {
-        await this.messaging.sendSms({
-          to,
-          body: sms.body,
-          kind: MessageKind.aviz_uploaded_sms,
-          metadata: meta,
+        await guard('sms', async () => {
+          await this.messaging.sendSms({
+            to,
+            body: sms.body,
+            kind: MessageKind.aviz_uploaded_sms,
+            metadata: sendMeta,
+          });
         });
       }
     }
@@ -211,6 +244,11 @@ export class AvizNotificationService {
       emails: emailRecipients.length,
       smsCount: smsRecipients.length,
       attached: !!attachments,
+      failures,
     });
+
+    if (failures > 0) {
+      throw new Error(`aviz-uploaded: ${failures} recipient(s) failed for request ${requestId}`);
+    }
   }
 }

@@ -1,4 +1,5 @@
 import { MessageKind, type Locale } from '@strawboss/types';
+import { smsField } from './sms-text';
 
 /**
  * Pure render functions per MessageKind, one per Locale (Task 6.3):
@@ -130,12 +131,21 @@ export interface AvizUploadedSmsCtx {
   downloadUrl: string;
 }
 
+/**
+ * Google Maps pin link. Coordinates are rounded to 5 decimals (~1 m): the raw PostGIS
+ * float8 renders as 15+ digits ("45.123456789012345"), which on its own was ~20
+ * characters of an SMS that is already tight on segments. Accepts numeric strings too —
+ * a `numeric` column arrives as a string through postgres.js.
+ */
 function fmtCoordsUrl(
-  lat: number | null | undefined,
-  lon: number | null | undefined,
+  lat: number | string | null | undefined,
+  lon: number | string | null | undefined,
 ): string | null {
   if (lat == null || lon == null) return null;
-  return `https://www.google.com/maps?q=${lat},${lon}`;
+  const la = Number(lat);
+  const lo = Number(lon);
+  if (!Number.isFinite(la) || !Number.isFinite(lo)) return null;
+  return `https://www.google.com/maps?q=${la.toFixed(5)},${lo.toFixed(5)}`;
 }
 
 /** Google Maps driving-directions link between two points. */
@@ -291,6 +301,11 @@ function renderRequestConfirmedRequester(ctx: RequestConfirmedCtx, locale: Local
 // driver_assigned (SMS)
 // ─────────────────────────────────────────────────────────────────────────
 
+// GSM-7 on purpose (N01): NO diacritics in ANY locale's fixed text, and every dynamic
+// field goes through smsField() (transliterate + cap). One "ț" forces the whole SMS to
+// UCS-2 (70 chars/segment, 3-4 segments here) and the gateway phone's SmsManager rejects
+// UCS-2 multipart sends with "getGroupIdLevel1". Target: a single GSM-7 segment in the
+// common case, never more than 2 (<= 306 chars). Same reasoning as aviz_uploaded_sms.
 const DRIVER_ASSIGNED_STRINGS: Record<
   Locale,
   {
@@ -304,71 +319,77 @@ const DRIVER_ASSIGNED_STRINGS: Record<
   }
 > = {
   ro: {
-    intro: 'Ați fost asignat pentru încărcare.\n',
-    parcelLabel: 'Parcelă',
+    intro: 'Ati fost asignat la incarcare.',
+    parcelLabel: 'Parcela',
     depotLabel: 'Depozit',
-    loaderLabel: 'Operator încărcare',
+    loaderLabel: 'Operator',
     telLabel: 'tel',
-    cropLabel: 'Recoltă',
-    mapLabel: 'Hartă',
+    cropLabel: 'Recolta',
+    mapLabel: 'Harta',
   },
   en: {
-    intro: 'You have been assigned for loading.\n',
+    intro: 'You are assigned for loading.',
     parcelLabel: 'Field',
     depotLabel: 'Depot',
-    loaderLabel: 'Loading operator',
+    loaderLabel: 'Operator',
     telLabel: 'tel',
     cropLabel: 'Crop',
     mapLabel: 'Map',
   },
   hu: {
-    intro: 'Rakodásra lett kijelölve.\n',
-    parcelLabel: 'Tábla',
-    depotLabel: 'Raktár',
-    loaderLabel: 'Rakodó kezelő',
+    intro: 'Rakodasra lett kijelolve.',
+    parcelLabel: 'Tabla',
+    depotLabel: 'Raktar',
+    loaderLabel: 'Rakodo',
     telLabel: 'tel',
-    cropLabel: 'Termény',
-    mapLabel: 'Térkép',
+    cropLabel: 'Termeny',
+    mapLabel: 'Terkep',
   },
 };
 
 function renderDriverAssigned(ctx: DriverAssignedCtx, locale: Locale) {
   const s = DRIVER_ASSIGNED_STRINGS[locale];
   const sourceLabel = ctx.isDepotSource ? s.depotLabel : s.parcelLabel;
-  const body =
-    s.intro +
-    (ctx.parcelName ? `${sourceLabel}: ${ctx.parcelName}` : `${sourceLabel}: -`) +
-    (ctx.locality ? `, ${ctx.locality}` : '') +
-    `\n` +
-    (ctx.loaderName ? `${s.loaderLabel}: ${ctx.loaderName}` : '') +
-    (ctx.loaderPhone ? ` (${s.telLabel}: ${ctx.loaderPhone})` : '') +
-    (ctx.cropType ? `\n${s.cropLabel}: ${ctx.cropType}` : '') +
-    (ctx.mapsUrl ? `\n${s.mapLabel}: ${ctx.mapsUrl}` : '');
-  return { body };
+  const lines: string[] = [s.intro];
+  lines.push(
+    `${sourceLabel}: ${smsField(ctx.parcelName, 40) || '-'}` +
+      (ctx.locality ? `, ${smsField(ctx.locality, 30)}` : ''),
+  );
+  const loader = smsField(ctx.loaderName, 30);
+  const loaderPhone = smsField(ctx.loaderPhone, 20);
+  if (loader || loaderPhone) {
+    lines.push(
+      `${s.loaderLabel}: ${loader || '-'}` + (loaderPhone ? ` (${s.telLabel}: ${loaderPhone})` : ''),
+    );
+  }
+  if (ctx.cropType) lines.push(`${s.cropLabel}: ${smsField(ctx.cropType, 20)}`);
+  if (ctx.mapsUrl) lines.push(`${s.mapLabel}: ${ctx.mapsUrl}`);
+  return { body: lines.join('\n') };
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 // driver_arrival_cmr_link (SMS)
 // ─────────────────────────────────────────────────────────────────────────
 
+// GSM-7, diacritic-free — see the note on DRIVER_ASSIGNED_STRINGS.
 const DRIVER_ARRIVAL_CMR_LINK_STRINGS: Record<
   Locale,
   { loadedPrefix: string; loadedSuffix: string; instructions: string }
 > = {
   ro: {
-    loadedPrefix: 'Încărcarea a fost finalizată (',
-    loadedSuffix: ' baloți).\n',
-    instructions: 'La sosirea la destinație, încărcați o poză a CMR-ului aici:\n',
+    loadedPrefix: 'Incarcare finalizata (',
+    loadedSuffix: ' baloti).\n',
+    instructions: 'La sosire, incarcati poza CMR aici:\n',
   },
   en: {
     loadedPrefix: 'Loading complete (',
     loadedSuffix: ' bales).\n',
-    instructions: 'When you arrive at the destination, upload a photo of the CMR here:\n',
+    instructions: 'On arrival, upload a photo of the CMR here:\n',
   },
   hu: {
-    loadedPrefix: 'A rakodás befejeződött (',
-    loadedSuffix: ' bála).\n',
-    instructions: 'A célállomásra érkezéskor töltsön fel egy fotót a CMR-ről itt:\n',
+    loadedPrefix: 'Rakodas kesz (',
+    loadedSuffix: ' bala).\n',
+    instructions: 'Erkezeskor toltse fel a CMR fotojat itt:\n',
   },
 };
 

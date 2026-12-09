@@ -10,6 +10,7 @@ import { MESSAGING_SERVICE, type IMessagingService } from './messaging.tokens';
 import { messageTemplates, fmtCoordsUrl, fmtDirectionsUrl } from './message-templates';
 import { buildRoute, staticMapUrl, type LatLon } from './route-map';
 import { AvizNotificationService } from './aviz-notification.service';
+import { normalizeRoPhone } from './phone';
 import { MessageKind, DEFAULT_LOCALE, isLocale, type Locale } from '@strawboss/types';
 import { QUEUE_MESSAGE_SEND } from '../jobs/queues';
 
@@ -78,7 +79,7 @@ export class TransportConfirmationProcessor extends WorkerHost {
   async process(job: Job): Promise<void> {
     if (job.name === 'aviz-uploaded') {
       const { requestId, fileUrl } = job.data as { requestId: string; fileUrl: string };
-      await this.avizNotifications.dispatch(requestId, fileUrl);
+      await this.avizNotifications.dispatch(requestId, fileUrl, { dedupeSince: job.timestamp });
       return;
     }
     if (job.name !== 'transport-confirmation') return;
@@ -232,7 +233,9 @@ export class TransportConfirmationProcessor extends WorkerHost {
     };
     const addSms = (raw: string | null) => {
       if (!raw) return;
-      const key = raw.replace(/[\s\-()]/g, '');
+      // Dedupe on the NORMALIZED number so "0722 123 456" and "+40722123456" are one
+      // recipient (they used to be two SMS to the same phone).
+      const key = normalizeRoPhone(raw) ?? raw.replace(/[\s\-()]/g, '');
       if (!key || seenPhones.has(key)) return;
       seenPhones.add(key);
       smsRecipients.push(raw);
@@ -259,17 +262,39 @@ export class TransportConfirmationProcessor extends WorkerHost {
       addSms(req.requester_phone);
     }
 
+    // `dedupeSince` = this job's enqueue time. If BullMQ retries the job (a recipient
+    // failed on attempt 1), recipients already handled by an earlier attempt are skipped
+    // by the messaging service instead of being e-mailed / texted twice.
+    const sendMeta = { ...meta, dedupeSince: job.timestamp };
+    let failures = 0;
+    const guard = async (label: string, fn: () => Promise<unknown>) => {
+      // One recipient's failure (a DB blip on its outbox INSERT, ...) must not lose the
+      // recipients after it — the old sequential loop threw out of the whole fan-out.
+      try {
+        await fn();
+      } catch (err) {
+        failures += 1;
+        this.winston.error(`Transport confirmation: ${label} failed`, {
+          context: 'TransportConfirmationProcessor',
+          requestId,
+          err: err instanceof Error ? { message: err.message } : String(err),
+        });
+      }
+    };
+
     // One detailed email per distinct recipient (personalized greeting) — each is
     // its own outbox row, individually retryable from /messages.
     for (const r of emailRecipients) {
-      const tpl = renderEmail(r.name, r.locale);
-      await this.messaging.sendEmail({
-        to: r.to,
-        subject: tpl.subject,
-        body: tpl.body,
-        html: tpl.html,
-        kind: MessageKind.transport_confirmed,
-        metadata: meta,
+      await guard('email', async () => {
+        const tpl = renderEmail(r.name, r.locale);
+        await this.messaging.sendEmail({
+          to: r.to,
+          subject: tpl.subject,
+          body: tpl.body,
+          html: tpl.html,
+          kind: MessageKind.transport_confirmed,
+          metadata: sendMeta,
+        });
       });
     }
 
@@ -287,11 +312,13 @@ export class TransportConfirmationProcessor extends WorkerHost {
         neededDate: req.needed_date,
       });
       for (const to of smsRecipients) {
-        await this.messaging.sendSms({
-          to,
-          body: sms.body,
-          kind: MessageKind.transport_confirmed_driver_sms,
-          metadata: meta,
+        await guard('sms', async () => {
+          await this.messaging.sendSms({
+            to,
+            body: sms.body,
+            kind: MessageKind.transport_confirmed_driver_sms,
+            metadata: sendMeta,
+          });
         });
       }
     }
@@ -302,6 +329,16 @@ export class TransportConfirmationProcessor extends WorkerHost {
       emails: emailRecipients.length,
       smsCount: smsRecipients.length,
       routed: distanceKm != null,
+      failures,
     });
+
+    // Everything that could be sent HAS been sent; now surface the failures so BullMQ
+    // retries the job (attempts > 1) and the failed-job monitor (F63) sees it. The retry
+    // is idempotent thanks to `dedupeSince`.
+    if (failures > 0) {
+      throw new Error(
+        `transport-confirmation: ${failures} recipient(s) failed for request ${requestId}`,
+      );
+    }
   }
 }

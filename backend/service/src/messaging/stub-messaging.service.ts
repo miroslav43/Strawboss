@@ -2,7 +2,12 @@ import { Injectable, Inject } from '@nestjs/common';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import type { Logger } from 'winston';
 import { MessageChannel } from '@strawboss/types';
-import type { IMessagingService, SendEmailParams, SendSmsParams } from './messaging.tokens';
+import type {
+  IMessagingService,
+  MessageSendResult,
+  SendEmailParams,
+  SendSmsParams,
+} from './messaging.tokens';
 
 /**
  * Default, UNWIRED messaging backend. It does not send anything — it only logs
@@ -14,7 +19,7 @@ import type { IMessagingService, SendEmailParams, SendSmsParams } from './messag
 export class StubMessagingService implements IMessagingService {
   constructor(@Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger) {}
 
-  async sendEmail(params: SendEmailParams): Promise<void> {
+  async sendEmail(params: SendEmailParams): Promise<MessageSendResult> {
     this.winston.log('flow', `[messaging:stub] EMAIL ${params.kind} → ${params.to}`, {
       context: 'StubMessagingService',
       channel: MessageChannel.email,
@@ -24,9 +29,10 @@ export class StubMessagingService implements IMessagingService {
       body: params.body,
       metadata: params.metadata,
     });
+    return { ok: true };
   }
 
-  async sendSms(params: SendSmsParams): Promise<void> {
+  async sendSms(params: SendSmsParams): Promise<MessageSendResult> {
     this.winston.log('flow', `[messaging:stub] SMS ${params.kind} → ${params.to}`, {
       context: 'StubMessagingService',
       channel: MessageChannel.sms,
@@ -35,5 +41,6 @@ export class StubMessagingService implements IMessagingService {
       body: params.body,
       metadata: params.metadata,
     });
+    return { ok: true };
   }
 }

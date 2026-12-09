@@ -5,6 +5,11 @@ import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { postResendEmail } from '../messaging/resend-client';
+import { INVALID_PHONE_ERROR, normalizeRoPhone } from '../messaging/phone';
+import {
+  loadRetryAttachments,
+  RETRY_ATTACHMENT_MISSING,
+} from '../messaging/email-attachments';
 import type { OutboundMessageRecord } from '@strawboss/types';
 
 const COLS = sql`
@@ -50,13 +55,14 @@ export class MessagesService {
 
   async retry(orgId: string, id: string): Promise<{ ok: true }> {
     const rows = (await this.drizzleProvider.db.execute(
-      sql`SELECT id, channel, to_address AS "to", subject, body, html
+      sql`SELECT id, channel, kind, to_address AS "to", subject, body, html
           FROM outbound_messages
           WHERE id = ${id}::uuid AND organization_id = ${orgId}::uuid
           LIMIT 1`,
     )) as unknown as {
       id: string;
       channel: string;
+      kind: string;
       to: string;
       subject: string | null;
       body: string;
@@ -65,11 +71,25 @@ export class MessagesService {
     const row = rows[0];
     if (!row) throw new NotFoundException('Message not found');
 
-    // SMS: reset to pending so a gateway device re-claims and re-sends it.
+    // SMS: reset to pending so a gateway device re-claims and re-sends it. The number is
+    // re-normalized on the way (N01) so an old row stored as "0722 123 456" can finally
+    // go out; one that still cannot be normalized stays failed with a clear reason.
     if (row.channel === 'sms') {
+      const to = normalizeRoPhone(row.to);
+      if (!to) {
+        await this.drizzleProvider.db.execute(
+          sql`UPDATE outbound_messages
+              SET status = 'failed', error = ${INVALID_PHONE_ERROR}, updated_at = now()
+              WHERE id = ${id}::uuid`,
+        );
+        throw new BadRequestException(INVALID_PHONE_ERROR);
+      }
+      // attempts / sent_at / delivered_at restart too: the gateway lease (F65) counts
+      // re-claims in `attempts` and ages a claim by `sent_at`.
       await this.drizzleProvider.db.execute(
         sql`UPDATE outbound_messages
-            SET status = 'pending', claimed_by_device = NULL, error = NULL, updated_at = now()
+            SET status = 'pending', to_address = ${to}, claimed_by_device = NULL, error = NULL,
+                attempts = 0, sent_at = NULL, delivered_at = NULL, updated_at = now()
             WHERE id = ${id}::uuid`,
       );
       return { ok: true };
@@ -79,11 +99,18 @@ export class MessagesService {
     const key = this.config.get<string>('RESEND_API_KEY');
     const from = this.config.get<string>('RESEND_FROM');
     if (!key || !from) throw new BadRequestException('RESEND_API_KEY / RESEND_FROM not configured');
+
+    // F109: the outbox stores no attachment bytes — rebuild them (aviz PDF) or refuse,
+    // never re-send an email that says "PDF attached" without the PDF.
+    const att = await loadRetryAttachments(this.config, row.kind, row.body, row.html);
+    if (att.required && !att.attachments) throw new BadRequestException(RETRY_ATTACHMENT_MISSING);
+
     const result = await postResendEmail(key, from, {
       to: row.to,
       subject: row.subject ?? '',
       html: row.html,
       text: row.body,
+      attachments: att.attachments,
     });
     if (!result.ok) {
       await this.drizzleProvider.db.execute(

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { phoneFieldSchema } from '../helpers/phone-normalize.js';
 
 /**
  * Schemas for the per-beneficiary reusable records managed from the public
@@ -19,7 +20,7 @@ export const portalPinSchema = z.string().regex(/^\d{4}$/, 'PIN must be exactly 
 // ── Contact ──────────────────────────────────────────────────────────────────
 export const createBeneficiaryContactSchema = z.object({
   name: z.string().min(1).max(120),
-  phone: z.string().min(4).max(40),
+  phone: phoneFieldSchema,
   email: z.string().email().max(160).nullable().optional(),
 });
 export type CreateBeneficiaryContactInput = z.infer<typeof createBeneficiaryContactSchema>;
@@ -44,7 +45,7 @@ export type UpdateBeneficiaryTruckInput = z.infer<typeof updateBeneficiaryTruckS
 // ── Driver ───────────────────────────────────────────────────────────────────
 export const createBeneficiaryDriverSchema = z.object({
   name: z.string().min(1).max(120),
-  phone: z.string().min(4).max(40),
+  phone: phoneFieldSchema,
   email: z.string().email().max(160).nullable().optional(),
 });
 export type CreateBeneficiaryDriverInput = z.infer<typeof createBeneficiaryDriverSchema>;

@@ -5,10 +5,12 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  type OnApplicationBootstrap,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectQueue } from '@nestjs/bullmq';
 import type { Queue } from 'bullmq';
+import type { Redis } from 'ioredis';
 import { sql } from 'drizzle-orm';
 import { timingSafeEqual, randomUUID, randomBytes, createHash } from 'node:crypto';
 import { createWriteStream, promises as fsp } from 'node:fs';
@@ -49,10 +51,40 @@ import type {
 import { FleetPushService } from './fleet-push.service';
 import { FeaturesService } from '../features/features.service';
 import { QUEUE_OTA_DEPLOY } from '../jobs/queues';
+import { REDIS_CONNECTION } from '../config/redis.config';
 import { postResendEmail } from '../messaging/resend-client';
+import { INVALID_PHONE_ERROR, normalizeRoPhone } from '../messaging/phone';
+import { loadRetryAttachments, RETRY_ATTACHMENT_MISSING } from '../messaging/email-attachments';
 
 /** Max APK size: 250 MB */
 export const APK_MAX_BYTES = 250 * 1024 * 1024;
+
+/** Hard deadline for the Tailscale API calls (F06) — fetch() has no default timeout. */
+const TAILSCALE_TIMEOUT_MS = 10_000;
+
+// ── OTA retry (F28) ─────────────────────────────────────────────────────────
+/** A `failed` device_ota_status row is served again once it has been quiet this long. */
+const OTA_FAILED_RETRY_COOLDOWN_MIN = 30;
+/** Same ceiling as the phone's own MAX_INSTALL_ATTEMPTS (mobile device-checkin.ts). */
+const OTA_MAX_ATTEMPTS = 3;
+
+// ── SMS gateway claim lease (F65) ───────────────────────────────────────────
+/** A claimed ('sent') SMS with no report after this long is handed out again. */
+const SMS_CLAIM_LEASE_MIN = 10;
+/** Max times one SMS is re-claimed after a lease expiry before it is failed for good. */
+const SMS_MAX_CLAIM_ATTEMPTS = 3;
+/** A claim this old is never re-sent (a "driver assigned" SMS a day late is noise). */
+const SMS_RECLAIM_MAX_AGE_H = 6;
+
+// ── Presence dead-man backoff (F70) ─────────────────────────────────────────
+/** Devices silent for longer than this are no longer FCM-woken (retired / dead phones). */
+const DEADMAN_GIVE_UP_MS = 7 * 24 * 3600 * 1000;
+/** First re-wake delay once a wake did not bring the phone back; doubles per attempt. */
+const DEADMAN_BACKOFF_BASE_MS = 2 * 60_000;
+/** Ceiling of the exponential backoff — at most one wake per device per hour. */
+const DEADMAN_BACKOFF_MAX_MS = 60 * 60_000;
+/** Redis key for one device's wake state; value = JSON {n, last, since}. */
+const DEADMAN_KEY_PREFIX = 'strawboss:presence:wake:';
 
 const DEVICE_COLS = sql`
   id,
@@ -167,7 +199,7 @@ interface PreloadedTailscaleState {
 }
 
 @Injectable()
-export class FleetService {
+export class FleetService implements OnApplicationBootstrap {
   private readonly uploadsRoot: string;
   private readonly jwtSecret: string;
 
@@ -177,10 +209,28 @@ export class FleetService {
     private readonly fleetPushService: FleetPushService,
     private readonly featuresService: FeaturesService,
     @InjectQueue(QUEUE_OTA_DEPLOY) private readonly otaDeployQueue: Queue,
+    @Inject(REDIS_CONNECTION) private readonly redis: Redis,
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger,
   ) {
     this.uploadsRoot = resolveUploadsRoot(configService);
     this.jwtSecret = configService.getOrThrow<string>('SUPABASE_JWT_SECRET');
+  }
+
+  /**
+   * F28 — scheduled deployments used to live ONLY as a delayed BullMQ job in Redis: a
+   * Redis flush/restore, or a job that exhausted its single attempt, left the
+   * deployment `pending` forever and the fleet silently never updated. On every boot one
+   * replica sweeps `pending` scheduled deployments: overdue ones are activated, future
+   * ones get their delayed job re-added (stable jobId => a no-op when it still exists).
+   * Fire-and-forget: never delays or fails boot.
+   */
+  onApplicationBootstrap(): void {
+    void this.sweepScheduledDeployments().catch((err) =>
+      this.winston.error('OTA scheduled-deployment sweep failed on boot', {
+        context: 'FleetService',
+        err: err instanceof Error ? { message: err.message, stack: err.stack } : err,
+      }),
+    );
   }
 
   // ─── Tailscale hostname sanitizer ────────────────────────────────────────────
@@ -265,8 +315,50 @@ export class FleetService {
       // REGISTRATION — first check-in for this deviceUuid
       isRegistration = true;
       const { token, tokenHash } = this.generateDeviceToken();
-      const inserted = await db.execute(
-        sql`INSERT INTO devices (
+
+      // F29 — a phone whose row a super-admin SOFT-DELETED (the documented way to make a
+      // device "re-register cleanly") used to hit the old full UNIQUE(device_uuid) on the
+      // INSERT below: a 500 on every check-in, forever. Migration 00105 makes the index
+      // partial (WHERE deleted_at IS NULL); here the soft-deleted row is REVIVED instead of
+      // leaving a second row behind, so its history (OTA status, remote commands, hostname)
+      // stays attached to one device id. The revive is a clean re-registration, exactly like
+      // a brand-new phone: fresh token, org unassigned, SMS-gateway flag cleared (a
+      // super-admin re-grants both), identity/version fields taken from this request.
+      // Tailscale state is left alone — it describes the real phone, not the registry row.
+      const revived = await db.execute(
+        sql`UPDATE devices SET
+              deleted_at        = NULL,
+              device_token_hash = ${tokenHash},
+              organization_id   = NULL,
+              is_sms_gateway    = false,
+              app_version       = ${dto.appVersion},
+              version_code      = ${dto.versionCode},
+              model             = ${dto.model ?? null},
+              manufacturer      = ${dto.manufacturer ?? null},
+              os_version        = ${dto.osVersion ?? null},
+              android_id        = ${dto.androidId ?? null},
+              push_token        = ${dto.pushToken ?? null},
+              is_device_owner   = ${dto.isDeviceOwner},
+              last_active_trip  = ${dto.activeTrip},
+              last_seen_at      = now(),
+              last_checkin_at   = now(),
+              updated_at        = now()
+            WHERE id = (
+              SELECT id FROM devices
+              WHERE device_uuid = ${dto.deviceUuid} AND deleted_at IS NOT NULL
+              ORDER BY deleted_at DESC
+              LIMIT 1
+            )
+            RETURNING id, organization_id`,
+      );
+      const revivedRow = (
+        revived as unknown as { id: string; organization_id: string | null }[]
+      )[0];
+
+      const inserted = revivedRow
+        ? [revivedRow]
+        : await db.execute(
+            sql`INSERT INTO devices (
               device_uuid, device_token_hash,
               app_version, version_code, model, manufacturer, os_version, android_id,
               push_token, is_device_owner, last_active_trip,
@@ -279,7 +371,7 @@ export class FleetService {
               ${dto.pushToken ?? null}, ${dto.isDeviceOwner}, ${dto.activeTrip},
               now(), now()
             ) RETURNING id, organization_id`,
-      );
+          );
       const newRow = (inserted as unknown as { id: string; organization_id: string | null }[])[0];
       deviceId = newRow.id;
       orgId = newRow.organization_id;
@@ -289,6 +381,7 @@ export class FleetService {
         context: 'FleetService',
         deviceUuid: dto.deviceUuid,
         deviceId,
+        revivedSoftDeleted: !!revivedRow,
       });
     } else {
       // RETURNING DEVICE — verify token
@@ -437,7 +530,7 @@ export class FleetService {
     // overwhelming majority of devices that are never the SMS gateway. Without this
     // gate that query (with its row locks) runs fleet-wide, every phone, every minute,
     // even though at most one device is ever a gateway.
-    const pendingSms = preloadedIsSmsGateway ? await this.computePendingSms(deviceId) : [];
+    const pendingSms = preloadedIsSmsGateway ? await this.computePendingSms(deviceId, orgId) : [];
 
     // 9. Per-org feature flags.
     //
@@ -686,7 +779,14 @@ export class FleetService {
     return commands;
   }
 
-  /** Apply SMS send-attempt receipts from a gateway device (anti-spoof: must own the row). */
+  /**
+   * Apply SMS send-attempt receipts from a gateway device.
+   *
+   * Anti-spoof: the row must be owned by the reporting device AND still be in the
+   * claimed (`sent`) state (F65). Without the status guard a late/duplicate report — or a
+   * report for a row whose lease already expired and was handed to another device —
+   * could overwrite a `delivered`/`failed`/`pending` row.
+   */
   private async applySmsReports(deviceId: string, reports: DeviceSmsReport[]): Promise<void> {
     const db = this.drizzleProvider.db;
     for (const r of reports) {
@@ -699,6 +799,7 @@ export class FleetService {
                 updated_at = now()
             WHERE id = ${r.id}::uuid
               AND channel = 'sms'
+              AND status = 'sent'
               AND claimed_by_device = ${deviceId}::uuid`,
       );
     }
@@ -708,16 +809,60 @@ export class FleetService {
    * Claim + return pending SMS for a gateway device: atomically marks them 'sent'
    * (claimed) so no other device grabs them, and returns {id, to, body}. Non-gateway
    * devices get nothing. FOR UPDATE SKIP LOCKED avoids double-claims under concurrency.
+   *
+   * F65 hardening:
+   *  - LEASE: a claim is only a promise. A row left `sent` with no report for
+   *    {@link SMS_CLAIM_LEASE_MIN} minutes (phone died / lost connectivity before its
+   *    report went out) is handed out again, up to {@link SMS_MAX_CLAIM_ATTEMPTS} claims
+   *    (`attempts` counts claims) — after that, or when the claim is older than
+   *    {@link SMS_RECLAIM_MAX_AGE_H} h, it is failed with a legible reason instead of
+   *    sitting `sent` forever. `sent_at` is the claim time.
+   *  - ORG SCOPE: a gateway that belongs to an organization only claims that
+   *    organization's SMS. A gateway with NO organization (the live one) keeps the old
+   *    behaviour and serves every org.
+   *
+   * The recipient is re-normalized on the way out (N01) so rows queued before the
+   * normalizer existed ("0722 123 456") still reach a gateway whose regex is strict.
    */
-  private async computePendingSms(deviceId: string): Promise<PendingSms[]> {
+  private async computePendingSms(deviceId: string, orgId: string | null): Promise<PendingSms[]> {
     const db = this.drizzleProvider.db;
-    const rows = await db.execute(
+
+    // 1. Reaper — give up on claims nobody is going to report.
+    await db.execute(
+      sql`UPDATE outbound_messages
+          SET status = 'failed',
+              error = 'Gateway-ul nu a raportat rezultatul trimiterii',
+              updated_at = now()
+          WHERE channel = 'sms'
+            AND status = 'sent'
+            AND delivered_at IS NULL
+            AND sent_at < now() - make_interval(mins => ${SMS_CLAIM_LEASE_MIN})
+            AND (
+              attempts >= ${SMS_MAX_CLAIM_ATTEMPTS}
+              OR sent_at < now() - make_interval(hours => ${SMS_RECLAIM_MAX_AGE_H})
+            )
+            AND (${orgId}::uuid IS NULL OR organization_id = ${orgId}::uuid)`,
+    );
+
+    // 2. Claim fresh rows + expired leases.
+    const rows = (await db.execute(
       sql`UPDATE outbound_messages
           SET status = 'sent', claimed_by_device = ${deviceId}::uuid,
-              sent_at = now(), updated_at = now()
+              sent_at = now(), attempts = attempts + 1, updated_at = now()
           WHERE id IN (
             SELECT om.id FROM outbound_messages om
-            WHERE om.channel = 'sms' AND om.status = 'pending'
+            WHERE om.channel = 'sms'
+              AND (
+                om.status = 'pending'
+                OR (
+                  om.status = 'sent'
+                  AND om.delivered_at IS NULL
+                  AND om.sent_at < now() - make_interval(mins => ${SMS_CLAIM_LEASE_MIN})
+                  AND om.sent_at >= now() - make_interval(hours => ${SMS_RECLAIM_MAX_AGE_H})
+                  AND om.attempts < ${SMS_MAX_CLAIM_ATTEMPTS}
+                )
+              )
+              AND (${orgId}::uuid IS NULL OR om.organization_id = ${orgId}::uuid)
               AND EXISTS (
                 SELECT 1 FROM devices d
                 WHERE d.id = ${deviceId}::uuid AND d.is_sms_gateway = true
@@ -727,8 +872,8 @@ export class FleetService {
             FOR UPDATE SKIP LOCKED
           )
           RETURNING id, to_address AS "to", body`,
-    );
-    return rows as unknown as PendingSms[];
+    )) as unknown as PendingSms[];
+    return rows.map((r) => ({ ...r, to: normalizeRoPhone(r.to) ?? r.to }));
   }
 
   /**
@@ -795,43 +940,129 @@ export class FleetService {
   }
 
   /**
-   * Presence dead-man: wake device-owner phones whose last check-in has gone
-   * stale by sending a high-priority FCM data push. The wake restarts the frozen/
-   * killed process, which re-arms the keep-alive PresenceService via onCreate.
-   * Called by the presence-deadman BullMQ job (~every 2 min). Best-effort.
+   * Presence dead-man: wake device-owner phones whose last check-in has gone stale by
+   * sending a high-priority FCM data push. The wake restarts the frozen/killed process,
+   * which re-arms the keep-alive PresenceService via onCreate. Called by the
+   * presence-deadman BullMQ job (every PRESENCE_DEADMAN_RUN_MS). Best-effort.
+   *
+   * F70 — it used to re-wake EVERY stale device-owner on EVERY scan, forever: ~12 retired /
+   * dead phones (the deprecated Honor units, factory-reset handsets) were pushed at 90 s
+   * intervals for weeks (~12k FCM sends a day) which also kept the "woken" metric
+   * saturated. Now:
+   *  - a device silent for more than {@link DEADMAN_GIVE_UP_MS} (7 days) is left alone;
+   *  - per device, the Nth consecutive wake that did NOT bring it back waits
+   *    min(1 h, 2 min * 2^(N-1)) after the previous one (first wake is immediate, so a
+   *    freshly frozen phone is revived exactly as fast as before). A check-in resets the
+   *    episode. State lives in Redis (keyed per device, TTL 8 days); if Redis is
+   *    unavailable the scan degrades to the old behaviour for that run — reviving a phone
+   *    beats saving a push.
    */
   async wakeStaleDeviceOwners(
     staleMs = PRESENCE_DEADMAN_STALE_MS,
-  ): Promise<{ scanned: number; woken: number; pruned: number }> {
+  ): Promise<{ scanned: number; woken: number; pruned: number; skippedBackoff: number }> {
     // Require last_checkin_at IS NOT NULL: a push_token only exists after a check-in,
     // so a genuinely never-seen row is skipped rather than FCM-spammed forever.
     const staleSeconds = Math.round(staleMs / 1000);
+    const giveUpSeconds = Math.round(DEADMAN_GIVE_UP_MS / 1000);
     const rows = (await this.drizzleProvider.db.execute(sql`
-      SELECT push_token AS "pushToken"
+      SELECT id,
+             push_token AS "pushToken",
+             (extract(epoch FROM last_checkin_at) * 1000)::float8 AS "lastCheckinMs"
       FROM devices
       WHERE is_device_owner = true
         AND deleted_at IS NULL
         AND push_token IS NOT NULL
         AND last_checkin_at IS NOT NULL
         AND last_checkin_at < now() - make_interval(secs => ${staleSeconds})
-    `)) as unknown as { pushToken: string | null }[];
-    const tokens = rows.map((r) => r.pushToken).filter((t): t is string => !!t);
-    if (tokens.length === 0) return { scanned: rows.length, woken: 0, pruned: 0 };
+        AND last_checkin_at > now() - make_interval(secs => ${giveUpSeconds})
+    `)) as unknown as { id: string; pushToken: string | null; lastCheckinMs: number }[];
+
+    const candidates = rows.filter((r): r is typeof r & { pushToken: string } => !!r.pushToken);
+    if (candidates.length === 0) {
+      return { scanned: rows.length, woken: 0, pruned: 0, skippedBackoff: 0 };
+    }
+
+    // ── per-device exponential backoff (Redis) ──
+    type WakeState = { n: number; last: number; since: number };
+    const now = Date.now();
+    let states: (WakeState | null)[] = candidates.map(() => null);
+    try {
+      const raw = await this.redis.mget(candidates.map((c) => `${DEADMAN_KEY_PREFIX}${c.id}`));
+      states = raw.map((v) => {
+        if (!v) return null;
+        try {
+          const p = JSON.parse(v) as Partial<WakeState>;
+          return typeof p.n === 'number' &&
+            typeof p.last === 'number' &&
+            typeof p.since === 'number'
+            ? { n: p.n, last: p.last, since: p.since }
+            : null;
+        } catch {
+          return null;
+        }
+      });
+    } catch (err) {
+      this.winston.warn('Presence dead-man: Redis unavailable, waking without backoff', {
+        context: 'FleetService',
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    const due: { id: string; pushToken: string; next: WakeState }[] = [];
+    let skippedBackoff = 0;
+    candidates.forEach((c, i) => {
+      const st = states[i];
+      // A different last_checkin than the one the episode started with = the phone came
+      // back at least once since the last wake -> a new episode (n restarts at 0).
+      const cur = st !== null && Math.abs(st.since - c.lastCheckinMs) < 1000 ? st : null;
+      const n = cur ? cur.n : 0;
+      if (cur && n > 0) {
+        const delay = Math.min(
+          DEADMAN_BACKOFF_MAX_MS,
+          DEADMAN_BACKOFF_BASE_MS * 2 ** Math.min(n - 1, 20),
+        );
+        if (now - cur.last < delay) {
+          skippedBackoff += 1;
+          return;
+        }
+      }
+      due.push({
+        id: c.id,
+        pushToken: c.pushToken,
+        next: { n: n + 1, last: now, since: c.lastCheckinMs },
+      });
+    });
+
+    if (due.length === 0) {
+      return { scanned: rows.length, woken: 0, pruned: 0, skippedBackoff };
+    }
 
     // sendPresenceWake returns tokens FCM reports as permanently dead — prune them so
     // a factory-reset/uninstalled phone stops being re-woken every scan.
-    const dead = await this.fleetPushService.sendPresenceWake(tokens);
+    const dead = await this.fleetPushService.sendPresenceWake(due.map((d) => d.pushToken));
     for (const t of dead) {
       await this.drizzleProvider.db.execute(
         sql`UPDATE devices SET push_token = NULL WHERE push_token = ${t}`,
       );
     }
+
+    try {
+      const pipe = this.redis.pipeline();
+      for (const d of due) {
+        pipe.set(`${DEADMAN_KEY_PREFIX}${d.id}`, JSON.stringify(d.next), 'EX', 8 * 24 * 3600);
+      }
+      await pipe.exec();
+    } catch {
+      // best-effort: worst case the next scan wakes the same devices again
+    }
+
     this.winston.log('flow', 'Presence dead-man woke stale device-owners', {
       context: 'FleetService',
-      woken: tokens.length,
+      woken: due.length,
       prunedDeadTokens: dead.length,
+      skippedBackoff,
     });
-    return { scanned: rows.length, woken: tokens.length, pruned: dead.length };
+    return { scanned: rows.length, woken: due.length, pruned: dead.length, skippedBackoff };
   }
 
   /**
@@ -1185,7 +1416,17 @@ export class FleetService {
   ): Promise<PendingDeployment | null> {
     const db = this.drizzleProvider.db;
 
-    // Find existing non-terminal device_ota_status for active deployments
+    // Find existing non-terminal device_ota_status for active deployments.
+    //
+    // F28 — `failed` used to be terminal: ONE transient download error (a 150 MB APK over
+    // a flaky cell link) ended the deployment for that phone for good, and the phone's own
+    // MAX_INSTALL_ATTEMPTS=3 retry ceiling could never be reached because the server
+    // stopped offering the release after the first failure. A `failed` row with
+    // attempt < OTA_MAX_ATTEMPTS is now offered again once it has been quiet for
+    // OTA_FAILED_RETRY_COOLDOWN_MIN minutes (flipped back to `notified` below, which also
+    // restarts the cool-down). The fan-out query further down keeps excluding any
+    // deployment that already has a row for this device — correct, because a recoverable
+    // failed row is served HERE and a non-recoverable one must stay un-offered.
     const existingRows = await db.execute(
       sql`SELECT dos.id AS "statusId", dos.state, dos.deployment_id AS "deploymentId",
                od.force_now AS "forceNow", od.target_kind AS "targetKind",
@@ -1197,7 +1438,14 @@ export class FleetService {
           JOIN ota_deployments od ON od.id = dos.deployment_id
           JOIN app_releases ar ON ar.id = od.release_id
           WHERE dos.device_id = ${deviceId}::uuid
-            AND dos.state NOT IN ('installed', 'failed')
+            AND (
+              dos.state NOT IN ('installed', 'failed')
+              OR (
+                dos.state = 'failed'
+                AND dos.attempt < ${OTA_MAX_ATTEMPTS}
+                AND dos.updated_at < now() - make_interval(mins => ${OTA_FAILED_RETRY_COOLDOWN_MIN})
+              )
+            )
             AND od.status = 'active'
             AND ar.deleted_at IS NULL
           ORDER BY ar.version_code DESC
@@ -1310,8 +1558,9 @@ export class FleetService {
       return null;
     }
 
-    // Update to notified if still pending
-    if (statusRow.state === 'pending') {
+    // Update to notified if still pending — or if this is a recoverable `failed` row being
+    // offered again (F28): flipping it re-arms the cool-down and shows the retry in admin.
+    if (statusRow.state === 'pending' || statusRow.state === 'failed') {
       await db.execute(
         sql`UPDATE device_ota_status SET state = 'notified'::ota_state, notified_at = now(), updated_at = now()
             WHERE id = ${statusRow.statusId}::uuid`,
@@ -1601,6 +1850,23 @@ export class FleetService {
     _mimetype: string,
     uploadedBy: string,
   ) {
+    // F28 — refuse a versionCode that already has a (non-deleted) release BEFORE streaming
+    // 100+ MB to disk. Two releases with one versionCode would make "which APK does the
+    // fleet install?" ambiguous (OTA anti-skew/downgrade guards compare versionCodes) and
+    // the partial unique index would only reject it AFTER the whole upload, as a 500.
+    const dupe = (await this.drizzleProvider.db.execute(
+      sql`SELECT id FROM app_releases
+          WHERE version_code = ${dto.versionCode} AND deleted_at IS NULL
+          LIMIT 1`,
+    )) as unknown as { id: string }[];
+    if (dupe.length) {
+      stream.resume(); // drain the unread multipart body so the request can finish
+      throw new ConflictException(
+        `A release with versionCode ${dto.versionCode} already exists (${dupe[0].id}). ` +
+          'Bump the versionCode or archive the existing release first.',
+      );
+    }
+
     const id = randomUUID();
     const apkKey = `apks/${id}.apk`;
     const dir = path.join(this.uploadsRoot, 'apks');
@@ -1645,8 +1911,10 @@ export class FleetService {
 
     const sha256 = hashStream.digest('hex');
 
-    const result = await this.drizzleProvider.db.execute(
-      sql`INSERT INTO app_releases (id, version, version_code, apk_key, sha256, size_bytes, changelog, mandatory, uploaded_by)
+    let result;
+    try {
+      result = await this.drizzleProvider.db.execute(
+        sql`INSERT INTO app_releases (id, version, version_code, apk_key, sha256, size_bytes, changelog, mandatory, uploaded_by)
           VALUES (
             ${id}::uuid,
             ${dto.version},
@@ -1658,7 +1926,16 @@ export class FleetService {
             ${dto.mandatory ?? false},
             ${uploadedBy}::uuid
           ) RETURNING ${RELEASE_COLS}`,
-    );
+      );
+    } catch (err) {
+      // Lost the race against a concurrent upload of the same versionCode (the pre-check
+      // above is not atomic): drop the orphan file and answer 409, not 500.
+      await fsp.unlink(absolute).catch(() => {});
+      if ((err as { code?: string } | null)?.code === '23505') {
+        throw new ConflictException(`A release with versionCode ${dto.versionCode} already exists`);
+      }
+      throw err;
+    }
 
     this.winston.log('flow', 'APK release created', {
       context: 'FleetService',
@@ -1775,11 +2052,7 @@ export class FleetService {
     } else {
       // Schedule a BullMQ delayed job; clamp negative delay to 0 (activate now)
       const delay = Math.max(0, new Date(dto.scheduledAt!).getTime() - Date.now());
-      await this.otaDeployQueue.add(
-        'activate',
-        { deploymentId },
-        { delay, jobId: `ota-deploy-${deploymentId}` },
-      );
+      await this.enqueueActivationJob(deploymentId, delay);
       this.winston.log('flow', 'OTA deployment scheduled', {
         context: 'FleetService',
         deploymentId,
@@ -1789,6 +2062,94 @@ export class FleetService {
     }
 
     return deployment;
+  }
+
+  /** BullMQ jobId of the delayed activation job of one scheduled deployment. */
+  private otaJobId(deploymentId: string): string {
+    return `ota-deploy-${deploymentId}`;
+  }
+
+  /**
+   * Queue (or re-queue) the delayed job that activates a scheduled deployment. The jobId is
+   * stable, so adding it again while it still exists is a no-op — which is what makes the
+   * boot-time sweep idempotent. attempts/backoff (F28): a transient DB/Redis error during
+   * activation used to be the job's one and only try.
+   */
+  private async enqueueActivationJob(deploymentId: string, delayMs: number): Promise<void> {
+    await this.otaDeployQueue.add(
+      'activate',
+      { deploymentId },
+      {
+        delay: Math.max(0, delayMs),
+        jobId: this.otaJobId(deploymentId),
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 30_000 },
+      },
+    );
+  }
+
+  /**
+   * F28 boot sweep — see {@link onApplicationBootstrap}. Single-flight across the two
+   * replicas via a session advisory lock on a reserved connection (same pattern as the
+   * trips boot backfill). Overdue `pending` deployments are activated (activateDeployment
+   * is idempotent: status flip + ON CONFLICT DO NOTHING fan-out); future ones get their
+   * delayed job re-added in case Redis lost it.
+   */
+  async sweepScheduledDeployments(): Promise<{ activated: number; requeued: number }> {
+    const lock = await this.drizzleProvider.client.reserve().catch(() => null);
+    if (!lock) return { activated: 0, requeued: 0 };
+
+    let acquired = false;
+    let activated = 0;
+    let requeued = 0;
+    try {
+      const lockRows = (await lock`
+        SELECT pg_try_advisory_lock(hashtext('strawboss:ota-sweep')) AS locked
+      `) as unknown as { locked: boolean }[];
+      if (!lockRows[0]?.locked) return { activated, requeued }; // the other replica owns it
+      acquired = true;
+
+      const due = (await this.drizzleProvider.db.execute(
+        sql`SELECT id, (scheduled_at <= now()) AS overdue,
+                   (extract(epoch FROM (scheduled_at - now())) * 1000)::float8 AS "delayMs"
+            FROM ota_deployments
+            WHERE status = 'pending' AND scheduled_at IS NOT NULL
+            ORDER BY scheduled_at ASC
+            LIMIT 50`,
+      )) as unknown as { id: string; overdue: boolean; delayMs: number }[];
+
+      for (const d of due) {
+        try {
+          if (d.overdue) {
+            await this.activateDeployment(d.id);
+            activated += 1;
+          } else {
+            await this.enqueueActivationJob(d.id, d.delayMs);
+            requeued += 1;
+          }
+        } catch (err) {
+          this.winston.warn('OTA sweep: could not handle scheduled deployment', {
+            context: 'FleetService',
+            deploymentId: d.id,
+            err: err instanceof Error ? { message: err.message } : err,
+          });
+        }
+      }
+      if (due.length > 0) {
+        this.winston.log('flow', 'OTA scheduled-deployment sweep', {
+          context: 'FleetService',
+          scanned: due.length,
+          activated,
+          requeued,
+        });
+      }
+    } finally {
+      if (acquired) {
+        await lock`SELECT pg_advisory_unlock(hashtext('strawboss:ota-sweep'))`.catch(() => {});
+      }
+      lock.release();
+    }
+    return { activated, requeued };
   }
 
   /**
@@ -1895,6 +2256,21 @@ export class FleetService {
       throw new ConflictException(`Deployment ${id} is already in a terminal state`);
     }
 
+    // F28 — the delayed activation job used to outlive the cancel and fire later (it was
+    // harmless only because activateDeployment() re-checks the status). Remove it so
+    // nothing lingers in Redis; best-effort — an active/locked job cannot be removed and
+    // that case is covered by the status check.
+    try {
+      const job = await this.otaDeployQueue.getJob(this.otaJobId(id));
+      if (job) await job.remove();
+    } catch (err) {
+      this.winston.warn('OTA deployment cancelled but its delayed job could not be removed', {
+        context: 'FleetService',
+        deploymentId: id,
+        err: err instanceof Error ? { message: err.message } : err,
+      });
+    }
+
     this.winston.log('flow', 'OTA deployment cancelled', {
       context: 'FleetService',
       deploymentId: id,
@@ -1993,10 +2369,13 @@ export class FleetService {
     }
     const orgId = (device['organizationId'] as string | null) ?? null;
     const body = dto.body?.trim() || `StrawBoss test SMS · ${new Date().toISOString()}`;
+    // E.164 when possible (N01); a number we cannot normalize is still queued as typed so
+    // the gateway's own verdict ("Invalid phone number") stays visible to the super-admin.
+    const to = normalizeRoPhone(dto.to) ?? dto.to;
 
     const result = await this.drizzleProvider.db.execute(
       sql`INSERT INTO outbound_messages (organization_id, channel, kind, to_address, body, status)
-          VALUES (${orgId}::uuid, 'sms', 'gateway_test', ${dto.to}, ${body}, 'pending')
+          VALUES (${orgId}::uuid, 'sms', 'gateway_test', ${to}, ${body}, 'pending')
           RETURNING id`,
     );
     const messageId = (result as unknown as { id: string }[])[0]?.id;
@@ -2051,11 +2430,12 @@ export class FleetService {
    */
   async retryMessage(id: string): Promise<{ ok: true }> {
     const rows = (await this.drizzleProvider.db.execute(
-      sql`SELECT id, channel, to_address AS "to", subject, body, html
+      sql`SELECT id, channel, kind, to_address AS "to", subject, body, html
           FROM outbound_messages WHERE id = ${id}::uuid LIMIT 1`,
     )) as unknown as {
       id: string;
       channel: string;
+      kind: string;
       to: string;
       subject: string | null;
       body: string;
@@ -2064,11 +2444,24 @@ export class FleetService {
     const row = rows[0];
     if (!row) throw new NotFoundException('Message not found');
 
-    // SMS: reset to pending so a gateway device re-claims and re-sends it.
+    // SMS: reset to pending so a gateway device re-claims and re-sends it. The number is
+    // re-normalized on the way (N01); one that still cannot be normalized stays failed
+    // with a clear reason. attempts / sent_at / delivered_at restart too: the gateway
+    // lease (F65) counts claims in `attempts` and ages a claim by `sent_at`.
     if (row.channel === 'sms') {
+      const to = normalizeRoPhone(row.to);
+      if (!to) {
+        await this.drizzleProvider.db.execute(
+          sql`UPDATE outbound_messages
+              SET status = 'failed', error = ${INVALID_PHONE_ERROR}, updated_at = now()
+              WHERE id = ${id}::uuid`,
+        );
+        throw new BadRequestException(INVALID_PHONE_ERROR);
+      }
       await this.drizzleProvider.db.execute(
         sql`UPDATE outbound_messages
-            SET status = 'pending', claimed_by_device = NULL, error = NULL, updated_at = now()
+            SET status = 'pending', to_address = ${to}, claimed_by_device = NULL, error = NULL,
+                attempts = 0, sent_at = NULL, delivered_at = NULL, updated_at = now()
             WHERE id = ${id}::uuid`,
       );
       return { ok: true };
@@ -2078,11 +2471,18 @@ export class FleetService {
     const key = this.configService.get<string>('RESEND_API_KEY');
     const from = this.configService.get<string>('RESEND_FROM');
     if (!key || !from) throw new BadRequestException('RESEND_API_KEY / RESEND_FROM not configured');
+
+    // F109: the outbox stores no attachment bytes — rebuild them (aviz PDF) or refuse,
+    // never re-send an email that says "PDF attached" without the PDF.
+    const att = await loadRetryAttachments(this.configService, row.kind, row.body, row.html);
+    if (att.required && !att.attachments) throw new BadRequestException(RETRY_ATTACHMENT_MISSING);
+
     const result = await postResendEmail(key, from, {
       to: row.to,
       subject: row.subject ?? '',
       html: row.html,
       text: row.body,
+      attachments: att.attachments,
     });
     if (!result.ok) {
       await this.drizzleProvider.db.execute(
@@ -2285,6 +2685,7 @@ export class FleetService {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: tokenBody.toString(),
+        signal: AbortSignal.timeout(TAILSCALE_TIMEOUT_MS), // F06
       });
       if (!tokenRes.ok) {
         this.winston.warn('Tailscale OAuth token exchange failed', {
@@ -2323,6 +2724,7 @@ export class FleetService {
           expirySeconds: 3600,
           description: `fleet ${hostname}`,
         }),
+        signal: AbortSignal.timeout(TAILSCALE_TIMEOUT_MS), // F06
       });
       if (!keyRes.ok) {
         this.winston.warn('Tailscale key minting failed', {

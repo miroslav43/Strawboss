@@ -4,7 +4,7 @@ import { MESSAGING_SERVICE } from './messaging.tokens';
 import { ResendMessagingService } from './resend-messaging.service';
 import { TransportConfirmationProcessor } from './transport-confirmation.processor';
 import { AvizNotificationService } from './aviz-notification.service';
-import { QUEUE_MESSAGE_SEND } from '../jobs/queues';
+import { QUEUE_MESSAGE_SEND, DEFAULT_JOB_OPTIONS, RETRYING_JOB_OPTIONS } from '../jobs/queues';
 
 /**
  * Binds the real outbound messaging service (email via Resend, SMS via the
@@ -13,7 +13,14 @@ import { QUEUE_MESSAGE_SEND } from '../jobs/queues';
  */
 @Global()
 @Module({
-  imports: [BullModule.registerQueue({ name: QUEUE_MESSAGE_SEND })],
+  imports: [
+    // F64: retry policy for any job added through THIS queue instance. registerQueue's
+    // defaultJobOptions REPLACES the shared one (shallow merge), hence the retention spread.
+    BullModule.registerQueue({
+      name: QUEUE_MESSAGE_SEND,
+      defaultJobOptions: { ...DEFAULT_JOB_OPTIONS, ...RETRYING_JOB_OPTIONS },
+    }),
+  ],
   providers: [
     { provide: MESSAGING_SERVICE, useClass: ResendMessagingService },
     TransportConfirmationProcessor,
