@@ -489,6 +489,19 @@ function validateColumnName(table: string, column: string): void {
   }
 }
 
+/**
+ * Columns a push result (`data`, also cached in `sync_idempotency.result_data`)
+ * carries: the same projection the phone gets on pull, plus the owner columns the
+ * replay check reads. Never `*` — that would hand back server-only columns (a
+ * trip's `public_sign_token`, fraud flags, geometry) to whoever pushed. Built
+ * from hard-coded constants only, so it is safe to splice with `sql.raw`.
+ */
+function pushResultColumnsSql(table: string): ReturnType<typeof sql.raw> {
+  const cols = new Set<string>(PULL_COLUMNS[table] ?? ['id', 'sync_version']);
+  for (const c of OWNER_COLUMNS[table] ?? []) cols.add(c);
+  return sql.raw([...cols].map((c) => `"${c}"`).join(', '));
+}
+
 @Injectable()
 export class SyncService {
   private readonly logger = new Logger(SyncService.name);
@@ -582,26 +595,39 @@ export class SyncService {
   }
 
   /**
-   * Same rule as `assertOwnership`, for a row the caller already holds in memory
-   * (an INSERT that hit an existing id). Pure — no query, so it is safe to call
+   * For an INSERT that hit an existing id (a replay whose first apply was lost,
+   * or two replicas racing): report success ONLY when the existing row is the one
+   * this insert would have written for this caller — an owner column equal to the
+   * caller (or, for an elevated role, to the owner the payload itself named). A
+   * row whose owner columns are all NULL, or owned by someone else, is NOT the
+   * caller's: adopting it would confirm (and return) a row the caller never wrote.
+   * Tables without an owner column rely on the org guard alone (only dispatch
+   * staff may insert into them — F13). Pure — no query, so it is safe to call
    * inside the apply transaction.
    */
-  private assertRowOwnedBy(
+  private assertReplayRowOwnedBy(
     table: string,
     row: Record<string, unknown>,
+    insertData: Record<string, unknown>,
     callerId: string,
     callerRole: string | undefined,
   ): void {
     const ownerColumns = OWNER_COLUMNS[table];
     if (!ownerColumns || ownerColumns.length === 0) return;
-    if (this.isElevatedSyncRole(callerRole)) return;
-    const ownerValues = ownerColumns
-      .map((c) => row[c])
-      .filter((v): v is string => v !== null && v !== undefined);
-    if (ownerValues.length === 0) return;
-    if (!ownerValues.includes(callerId)) {
+    const accepted = new Set<string>([callerId]);
+    if (this.isElevatedSyncRole(callerRole)) {
+      for (const c of ownerColumns) {
+        const v = insertData[c];
+        if (typeof v === 'string' && v.length > 0) accepted.add(v);
+      }
+    }
+    const owned = ownerColumns.some((c) => {
+      const v = row[c];
+      return typeof v === 'string' && accepted.has(v);
+    });
+    if (!owned) {
       throw new BadRequestException(
-        `Record ${String(row.id)} in table '${table}' is not owned by the caller`,
+        `Record ${String(row.id)} in table '${table}' already exists and is not owned by the caller`,
       );
     }
   }
@@ -828,6 +854,20 @@ export class SyncService {
       // sync_version is assigned by the set_sync_version() DB trigger.
       insertData = { ...mutation.data };
       delete insertData.sync_version;
+      // The row's id IS the mutation's recordId: idempotency, the ON CONFLICT
+      // replay check and the result all key on recordId, so a payload naming a
+      // different id would conflict on one row and be checked against another.
+      const dataId = insertData.id;
+      if (
+        dataId !== undefined &&
+        dataId !== null &&
+        String(dataId).toLowerCase() !== mutation.recordId.toLowerCase()
+      ) {
+        throw new BadRequestException(
+          `data.id does not match recordId '${mutation.recordId}' on insert into '${mutation.table}'`,
+        );
+      }
+      delete insertData.id;
       for (const col of Object.keys(insertData)) {
         validateColumnName(mutation.table, col);
       }
@@ -849,6 +889,9 @@ export class SyncService {
       if (orgId !== null && SYNCABLE_TABLES.has(mutation.table)) {
         insertData.organization_id = orgId;
       }
+      // Always the recordId (validated as a UUID above), never a DB default —
+      // otherwise ON CONFLICT (id) could never catch a replay.
+      insertData.id = mutation.recordId;
     } else if (mutation.action === 'update') {
       // Ownership guard: only the owning operator (or an elevated role) may
       // update this record — prevents e.g. driver A editing driver B's trip.
@@ -904,12 +947,13 @@ export class SyncService {
             typeof v === 'object' && v !== null ? sql`${JSON.stringify(v)}::jsonb` : sql`${v}`,
           );
           const valsSql = sql.join(placeholders, sql`, `);
+          const resultColsSql = pushResultColumnsSql(mutation.table);
 
           const insertResult = await tx.execute(
             sql`INSERT INTO ${sql.raw(`"${mutation.table}"`)} (${colsSql})
                 VALUES (${valsSql})
                 ON CONFLICT (id) DO NOTHING
-                RETURNING *`,
+                RETURNING ${resultColsSql}`,
           );
           const rows = insertResult as unknown as Record<string, unknown>[];
           if (rows.length > 0) {
@@ -920,7 +964,7 @@ export class SyncService {
             // same row. Success IF it is the caller's own row in the caller's
             // org — never reveal or adopt someone else's.
             const existingRow = (await tx.execute(
-              sql`SELECT * FROM ${sql.raw(`"${mutation.table}"`)}
+              sql`SELECT ${resultColsSql} FROM ${sql.raw(`"${mutation.table}"`)}
                   WHERE id = ${mutation.recordId}${orgGuard}
                   LIMIT 1`,
             )) as unknown as Record<string, unknown>[];
@@ -929,7 +973,13 @@ export class SyncService {
                 `Record ${mutation.recordId} already exists outside caller's organization`,
               );
             }
-            this.assertRowOwnedBy(mutation.table, existingRow[0], callerId, callerRole);
+            this.assertReplayRowOwnedBy(
+              mutation.table,
+              existingRow[0],
+              insertData,
+              callerId,
+              callerRole,
+            );
             resultData = existingRow[0];
             status = 'skipped';
           }
@@ -965,7 +1015,7 @@ export class SyncService {
             sql`UPDATE ${sql.raw(`"${mutation.table}"`)}
                 SET ${setClause}
                 WHERE id = ${mutation.recordId}${orgGuard}
-                RETURNING *`,
+                RETURNING ${pushResultColumnsSql(mutation.table)}`,
           );
           const rows = updateResult as unknown as Record<string, unknown>[];
           if (rows.length === 0 && orgId !== null) {
