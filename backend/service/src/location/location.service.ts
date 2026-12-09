@@ -17,6 +17,9 @@ import {
   clampSpeedMs,
 } from '../common/gps-noise';
 import { cleanRoutePoints } from '../common/route-cleaning';
+import { excludedCheckinFix, trackFixClause } from '../common/gps-fix-filter';
+import { tsWindowClause } from '../common/season-range';
+import { romaniaDay } from '../common/bale-flow-sql';
 import { QUEUE_GEOFENCE_CHECK } from '../jobs/queues';
 import type {
   KmByDayResponse,
@@ -933,7 +936,10 @@ export class LocationService {
     // getBestEffortPosition): a phone whose location task died still posts a
     // network fix every 60 s, and those hop between cell towers kilometres
     // apart. Raw mode keeps them — it must show exactly what was stored.
-    const sourceFilter = raw ? sql`` : sql`AND (source IS NULL OR source <> 'checkin')`;
+    // From vc58 the alarm's fix is real GNSS, so a check-in row is kept when its
+    // accuracy_m is < 100 (trackFixFilter, F40) and only the network-quality
+    // ones are left out.
+    const sourceFilter = raw ? sql`` : trackFixClause();
 
     const result = await this.drizzleProvider.db.execute(sql`
       SELECT
@@ -1041,7 +1047,7 @@ export class LocationService {
     const rows = (await this.drizzleProvider.db.execute(sql`
       SELECT
         COUNT(*)::int AS total,
-        COUNT(*) FILTER (WHERE source = 'checkin')::int AS checkin
+        COUNT(*) FILTER (WHERE ${excludedCheckinFix()})::int AS checkin
       FROM machine_location_events
       WHERE machine_id = ${machineId}::uuid
         AND recorded_at >= ${from}::timestamptz
@@ -1053,8 +1059,8 @@ export class LocationService {
   /**
    * Return per-day kilometre totals for one machine in the date range
    * [from, to] inclusive. Each day's km comes from summing pairwise
-   * `ST_DistanceSphere` legs between consecutive GPS samples in that UTC
-   * day. Days with no data return `km=0, pointCount=0` (zero-fill via
+   * `ST_DistanceSphere` legs between consecutive GPS samples in that
+   * Europe/Bucharest day. Days with no data return `km=0, pointCount=0` (zero-fill via
    * `generate_series`) so charts stay contiguous.
    *
    * Noise handling mirrors `reports.service.ts`: fixes worse than
@@ -1119,19 +1125,23 @@ export class LocationService {
       throw new BadRequestException('Machine not found');
     }
 
+    // Days are Bucharest days and the window is Bucharest-anchored (F144), like
+    // every other window in the backend; a UTC day filed a 01:00 local fix under
+    // the previous date.
+    const window = tsWindowClause(sql`recorded_at`, { dateFrom: from, dateTo: to });
+
     const result = (await this.drizzleProvider.db.execute(sql`
       WITH pts AS (
         SELECT
-          (recorded_at AT TIME ZONE 'UTC')::date AS day,
+          ${romaniaDay(sql`recorded_at`)} AS day,
           recorded_at,
           ST_SetSRID(ST_MakePoint(lon, lat), 4326) AS geom
         FROM machine_location_events
         WHERE machine_id = ${machineId}::uuid
-          AND recorded_at >= ${from}::date
-          AND recorded_at <  (${to}::date + INTERVAL '1 day')
+          ${window}
           AND accuracy_m IS NOT NULL
           AND accuracy_m <= ${ACCURACY_CAP_M}
-          AND (source IS NULL OR source <> 'checkin')
+          ${trackFixClause()}
       ),
       pairwise AS (
         SELECT

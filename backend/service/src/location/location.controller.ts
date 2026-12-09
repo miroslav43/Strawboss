@@ -5,6 +5,7 @@ import { CurrentUser } from '../auth/current-user.decorator';
 import type { RequestUser } from '../auth/auth.guard';
 import type { LocationReportBatchDto, LocationReportDto } from '@strawboss/types';
 import { UserRole } from '@strawboss/types';
+import { scopeOrgId } from '../common/org-scope';
 
 @Controller('location')
 export class LocationController {
@@ -18,7 +19,7 @@ export class LocationController {
   @Post('report')
   @HttpCode(HttpStatus.NO_CONTENT)
   async report(@Body() dto: LocationReportDto, @CurrentUser() user: RequestUser): Promise<void> {
-    await this.locationService.reportLocation(dto, user.id, user.organizationId);
+    await this.locationService.reportLocation(dto, user.id, scopeOrgId(user));
   }
 
   /**
@@ -36,17 +37,18 @@ export class LocationController {
     @Body() dto: LocationReportBatchDto,
     @CurrentUser() user: RequestUser,
   ): Promise<void> {
-    await this.locationService.reportLocationBatch(dto?.reports, user.id, user.organizationId);
+    await this.locationService.reportLocationBatch(dto?.reports, user.id, scopeOrgId(user));
   }
 
   /**
    * GET /api/v1/location/machines
-   * Admin-only: last known GPS position for every machine in the caller's organization.
+   * Admin/dispatcher: last known GPS position for every machine in the caller's organization
+   * (the dispatcher is a first-class web role and works from this map — F110).
    */
   @Get('machines')
-  @Roles(UserRole.admin)
+  @Roles(UserRole.admin, UserRole.dispatcher)
   getLastKnownPositions(@CurrentUser() user: RequestUser) {
-    return this.locationService.getLastKnownPositions(user.organizationId);
+    return this.locationService.getLastKnownPositions(scopeOrgId(user));
   }
 
   /**
@@ -61,7 +63,7 @@ export class LocationController {
 
   /**
    * GET /api/v1/location/machines/:machineId/route?from=...&to=...
-   * Admin-only: GPS route history for a specific machine within a time range,
+   * Admin/dispatcher (Tracks, read-only): GPS route history for a specific machine within a time range,
    * scoped to the caller's organization.
    *
    * The track is noise-filtered and split into segments by default. Optional
@@ -70,7 +72,7 @@ export class LocationController {
    * the accuracy ceiling. Both are clamped service-side.
    */
   @Get('machines/:machineId/route')
-  @Roles(UserRole.admin)
+  @Roles(UserRole.admin, UserRole.dispatcher)
   getRouteHistory(
     @Param('machineId') machineId: string,
     @Query('from') from: string,
@@ -80,7 +82,7 @@ export class LocationController {
     @Query('maxAccuracyM') maxAccuracyMRaw?: string,
   ) {
     const maxAccuracyM = maxAccuracyMRaw ? Number(maxAccuracyMRaw) : undefined;
-    return this.locationService.getRouteHistory(machineId, from, to, user.organizationId, {
+    return this.locationService.getRouteHistory(machineId, from, to, scopeOrgId(user), {
       raw: rawRaw === '1' || rawRaw === 'true',
       maxAccuracyM: Number.isFinite(maxAccuracyM) ? maxAccuracyM : undefined,
     });
@@ -108,7 +110,7 @@ export class LocationController {
         radiusM: Number.isFinite(radiusM) ? radiusM : undefined,
         windowMinutes: Number.isFinite(windowMinutes) ? windowMinutes : undefined,
       },
-      user.organizationId,
+      scopeOrgId(user),
     );
   }
 
@@ -135,23 +137,23 @@ export class LocationController {
         radiusM: Number.isFinite(radiusM) ? radiusM : undefined,
         windowMinutes: Number.isFinite(windowMinutes) ? windowMinutes : undefined,
       },
-      user.organizationId,
+      scopeOrgId(user),
     );
   }
 
   /**
    * GET /api/v1/location/machines/:machineId/km-by-day?from=...&to=...
-   * Admin-only: per-day kilometre totals for one machine (T18).
+   * Admin/dispatcher: per-day kilometre totals for one machine (T18).
    */
   @Get('machines/:machineId/km-by-day')
-  @Roles(UserRole.admin)
+  @Roles(UserRole.admin, UserRole.dispatcher)
   getKmByDay(
     @Param('machineId') machineId: string,
     @Query('from') from: string,
     @Query('to') to: string,
     @CurrentUser() user: RequestUser,
   ) {
-    return this.locationService.getKmByDay(machineId, from, to, user.organizationId);
+    return this.locationService.getKmByDay(machineId, from, to, scopeOrgId(user));
   }
 
   /**
@@ -176,7 +178,7 @@ export class LocationController {
         radiusM: Number.isFinite(radiusM) ? radiusM : undefined,
         windowMinutes: Number.isFinite(windowMinutes) ? windowMinutes : undefined,
       },
-      user.organizationId,
+      scopeOrgId(user),
     );
   }
 
@@ -198,7 +200,7 @@ export class LocationController {
     return this.locationService.getMachineLastLocation(
       machineId,
       Number.isFinite(w) ? (w as number) : 30,
-      user.organizationId,
+      scopeOrgId(user),
     );
   }
 }

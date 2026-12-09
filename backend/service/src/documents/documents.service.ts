@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { DrizzleProvider } from '../database/drizzle.provider';
@@ -34,6 +34,35 @@ const DOCUMENT_COLUMNS = sql`
   organization_id  AS "organizationId"
 `;
 
+/**
+ * The LIST projection: identical to DOCUMENT_COLUMNS except that an inline
+ * `data:` file is NOT returned (F52). Until the one-off migration
+ * (scripts/remediation/2026-12-09/migrate-cmr-to-files.mjs) has run, ~90 CMR rows
+ * still hold their whole PDF as a base64 data URL in `file_url`; returning it for
+ * up to 1000 rows made `GET /documents` ~720 KB per response. Such a row comes
+ * back with `fileUrl: null` here and is fetched by id (`GET /documents/:id`,
+ * which still returns it) when someone actually opens it.
+ */
+const DOCUMENT_LIST_COLUMNS = sql`
+  id,
+  trip_id          AS "tripId",
+  trip_request_id  AS "tripRequestId",
+  document_type    AS "documentType",
+  status,
+  title,
+  CASE WHEN file_url LIKE 'data:%' THEN NULL ELSE file_url END AS "fileUrl",
+  file_size_bytes  AS "fileSizeBytes",
+  mime_type        AS "mimeType",
+  metadata,
+  generated_at     AS "generatedAt",
+  sent_at          AS "sentAt",
+  sent_to          AS "sentTo",
+  created_at       AS "createdAt",
+  updated_at       AS "updatedAt",
+  deleted_at       AS "deletedAt",
+  organization_id  AS "organizationId"
+`;
+
 @Injectable()
 export class DocumentsService {
   constructor(private readonly drizzleProvider: DrizzleProvider) {}
@@ -48,7 +77,10 @@ export class DocumentsService {
     // The unfiltered (cross-org) branch is gated on an explicit super_admin
     // role, never on `orgId` being null — an unauthenticated/anon identity
     // also produces a null orgId and must never see every org's documents.
+    // A non-super_admin with no organization is refused outright (F27) rather
+    // than silently matching `organization_id = NULL`.
     if (callerRole !== 'super_admin') {
+      if (!orgId) throw new ForbiddenException('No organization');
       conditions.push(sql`organization_id = ${orgId}::uuid`);
     }
     if (filters?.tripId) {
@@ -63,7 +95,7 @@ export class DocumentsService {
 
     const where = sql.join(conditions, sql` AND `);
     const result = await this.drizzleProvider.db.execute(
-      sql`SELECT ${DOCUMENT_COLUMNS} FROM documents WHERE ${where} ORDER BY created_at DESC LIMIT 1000`,
+      sql`SELECT ${DOCUMENT_LIST_COLUMNS} FROM documents WHERE ${where} ORDER BY created_at DESC LIMIT 1000`,
     );
     return result;
   }
@@ -72,8 +104,9 @@ export class DocumentsService {
     const conditions: ReturnType<typeof sql>[] = [sql`id = ${id}`, sql`deleted_at IS NULL`];
 
     // Same rule as list(): only an explicit super_admin caller may skip the
-    // org filter.
+    // org filter, and nobody else may arrive without one.
     if (callerRole !== 'super_admin') {
+      if (!orgId) throw new ForbiddenException('No organization');
       conditions.push(sql`organization_id = ${orgId}::uuid`);
     }
 
@@ -142,6 +175,45 @@ export class DocumentsService {
     const where = sql.join(conditions, sql` AND `);
     await executor.execute(
       sql`UPDATE documents SET deleted_at = NOW(), updated_at = NOW() WHERE ${where}`,
+    );
+  }
+
+  /**
+   * Replace THE active document of `documentType` on a trip request, atomically
+   * (F153): retire the current one and insert the new one in ONE transaction,
+   * serialized per (request, type) by an advisory lock.
+   *
+   * Two statements on the pool were two independent transactions, so a double
+   * click (two concurrent regenerations) could leave TWO active rows, and a
+   * failure between them left ZERO. Same pattern as CmrScansService.attachScan.
+   * `executor` lets a caller that already owns a transaction join it (the advisory
+   * lock is transaction-scoped either way).
+   */
+  async replaceForTripRequest(
+    orgId: string,
+    tripRequestId: string,
+    documentType: string,
+    data: Parameters<DocumentsService['create']>[1],
+    executor?: SqlExecutor,
+  ) {
+    const run = async (tx: SqlExecutor) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`documents:${tripRequestId}:${documentType}`}))`,
+      );
+      await this.softDeleteByTripRequest(orgId, tripRequestId, documentType, tx);
+      return this.create(orgId, data, tx);
+    };
+    if (executor) return run(executor);
+    return this.drizzleProvider.db.transaction(async (tx) => run(tx));
+  }
+
+  /** Record the stored size of a generated file (the list shows it as "KB"). */
+  async setFileSize(id: string, orgId: string | null, sizeBytes: number) {
+    const whereConditions: ReturnType<typeof sql>[] = [sql`id = ${id}`];
+    if (orgId !== null) whereConditions.push(sql`organization_id = ${orgId}::uuid`);
+    const where = sql.join(whereConditions, sql` AND `);
+    await this.drizzleProvider.db.execute(
+      sql`UPDATE documents SET file_size_bytes = ${sizeBytes} WHERE ${where}`,
     );
   }
 

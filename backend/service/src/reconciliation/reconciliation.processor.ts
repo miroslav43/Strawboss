@@ -5,7 +5,7 @@ import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { sql } from 'drizzle-orm';
 import type { Job } from 'bullmq';
 import { DrizzleProvider } from '../database/drizzle.provider';
-import { ReconciliationService } from './reconciliation.service';
+import { ReconciliationService, notSeedMachine } from './reconciliation.service';
 import { AlertsService } from '../alerts/alerts.service';
 import { evaluateAlerts } from '@strawboss/domain';
 import { QUEUE_RECONCILIATION } from '../jobs/queues';
@@ -51,7 +51,7 @@ export class ReconciliationProcessor extends WorkerHost {
 
     // Reconcile bales for all active parcels
     const parcelsResult = await this.drizzleProvider.db.execute(
-      sql`SELECT id, organization_id FROM parcels WHERE is_active = true AND deleted_at IS NULL`,
+      sql`SELECT id, organization_id FROM parcels WHERE is_active = true AND deleted_at IS NULL LIMIT 20000`,
     );
     const parcels = parcelsResult as unknown as { id: string; organization_id: string | null }[];
 
@@ -109,9 +109,14 @@ export class ReconciliationProcessor extends WorkerHost {
     }
 
     // Reconcile fuel for all active machines (trucks)
+    // Seed/demo machines (c0000000-…) are not fleet: they produced an hourly fuel
+    // "anomaly" for a truck that never drove (F147). Excluded here; the one-off
+    // soft-delete is scripts/remediation/2026-12-09/soft-delete-seed-machines.sql.
     const machinesResult = await this.drizzleProvider.db.execute(
       sql`SELECT id, organization_id FROM machines
-          WHERE machine_type = 'truck' AND is_active = true AND deleted_at IS NULL`,
+          WHERE machine_type = 'truck' AND is_active = true AND deleted_at IS NULL
+          ${notSeedMachine(sql`id`)}
+          LIMIT 5000`,
     );
     const machines = machinesResult as unknown as { id: string; organization_id: string | null }[];
 

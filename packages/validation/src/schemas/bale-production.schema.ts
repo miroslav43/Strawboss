@@ -3,6 +3,7 @@ import { uuidSchema } from '../helpers/uuid.js';
 import { isoDateSchema } from '../helpers/iso-date.js';
 import { timestampsSchema } from '../helpers/common.js';
 import { softDeleteSchema } from '../helpers/common.js';
+import { MAX_BALES_PER_PRODUCTION } from '../helpers/quantity-caps.js';
 
 export const baleProductionSchema = z
   .object({
@@ -27,7 +28,8 @@ export const createBaleProductionSchema = z.object({
   // recording production manually from the baler's web page have no operator.
   operatorId: uuidSchema.nullable().optional(),
   productionDate: z.string().min(1),
-  baleCount: z.number().int().positive(),
+  // Capped (N04) — see helpers/quantity-caps.ts.
+  baleCount: z.number().int().positive().max(MAX_BALES_PER_PRODUCTION),
   avgBaleWeightKg: z.number().positive().nullable().optional(),
   startTime: isoDateSchema.nullable().optional(),
   endTime: isoDateSchema.nullable().optional(),

@@ -51,8 +51,30 @@ COPY --from=builder /app/packages/domain/node_modules ./packages/domain/node_mod
 
 WORKDIR /app/backend/service
 EXPOSE 3001
-# wget — container healthcheck. chromium + deps — CMR PDF rendering (Puppeteer).
-RUN apk add --no-cache wget chromium nss freetype harfbuzz ca-certificates ttf-freefont
+# wget — container healthcheck. chromium + deps — CMR/comandă PDF rendering (Puppeteer).
+#
+# CHROMIUM_VERSION (F140): `chromium` used to float with whatever Alpine's repo held
+# on the build day, so two builds of the same commit could render PDFs with
+# different browsers — and a rebuild after Alpine dropped a release changed
+# rendering with no code change. Pin it by passing the exact apk version at build
+# time (find it in the running image: `docker run --rm <image> apk info -v chromium`):
+#
+#   docker build --build-arg CHROMIUM_VERSION=<version>-r<n> -f Dockerfile.backend .
+#
+# Left empty it installs the current one (so an unconfigured build still works) —
+# but the version actually installed is printed and checked below either way.
+# The base image itself (`node:22-alpine`, a moving tag) should ALSO be pinned to
+# a digest once chosen: `FROM node:22-alpine@sha256:<digest>` — see the remediation
+# notes, that value must come from the registry, not be guessed here.
+ARG CHROMIUM_VERSION=
+RUN apk add --no-cache wget nss freetype harfbuzz ca-certificates ttf-freefont \
+  && if [ -n "$CHROMIUM_VERSION" ]; then \
+       apk add --no-cache "chromium=${CHROMIUM_VERSION}"; \
+     else \
+       apk add --no-cache chromium; \
+     fi \
+  && test -x /usr/bin/chromium-browser \
+  && echo "chromium installed: $(apk info -v chromium) / $(/usr/bin/chromium-browser --version)"
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 RUN mkdir -p /app/logs /app/uploads/avatars /app/uploads/receipts \

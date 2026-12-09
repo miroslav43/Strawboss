@@ -63,6 +63,12 @@ export {
   loaderRecallResponseSchema,
 } from './schemas/trip.schema.js';
 
+export {
+  MAX_FUEL_LITERS_PER_LOG,
+  MAX_BALES_PER_LOAD,
+  MAX_BALES_PER_PRODUCTION,
+} from './helpers/quantity-caps.js';
+
 export { baleLoadSchema, createBaleLoadSchema } from './schemas/bale-load.schema.js';
 
 export {

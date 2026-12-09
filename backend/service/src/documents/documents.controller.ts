@@ -1,12 +1,24 @@
-import { Controller, Get, Param, Query, Res, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Controller,
+  Get,
+  NotFoundException,
+  Param,
+  ParseUUIDPipe,
+  Query,
+  Res,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { FastifyReply } from 'fastify';
-import { UserRole } from '@strawboss/types';
+import { DocumentType, UserRole } from '@strawboss/types';
 import { DocumentsService } from './documents.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { Roles } from '../auth/roles.guard';
 import type { RequestUser } from '../auth/auth.guard';
 import { isUploadUrl, signUploadUrl } from '../uploads/uploads-signing';
+import { scopeOrgId } from '../common/org-scope';
+
+const DOCUMENT_TYPES: ReadonlySet<string> = new Set<string>(Object.values(DocumentType));
 
 @Roles(UserRole.admin, UserRole.dispatcher)
 @Controller('documents')
@@ -19,24 +31,32 @@ export class DocumentsController {
   @Get()
   list(
     @CurrentUser() user: RequestUser,
-    @Query('tripId') tripId?: string,
+    // A malformed id / type used to reach the `::uuid` / enum cast and answer 500
+    // (F153); both are 400 now. `optional` keeps `GET /documents` (no filter).
+    @Query('tripId', new ParseUUIDPipe({ optional: true })) tripId?: string,
     @Query('documentType') documentType?: string,
   ) {
-    return this.documentsService.list(user.organizationId, user.role, { tripId, documentType });
+    if (documentType !== undefined && documentType !== '' && !DOCUMENT_TYPES.has(documentType)) {
+      throw new BadRequestException('Invalid documentType');
+    }
+    return this.documentsService.list(scopeOrgId(user), user.role, {
+      tripId,
+      documentType: documentType || undefined,
+    });
   }
 
   @Get(':id')
-  findById(@Param('id') id: string, @CurrentUser() user: RequestUser) {
-    return this.documentsService.findById(id, user.organizationId, user.role);
+  findById(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser() user: RequestUser) {
+    return this.documentsService.findById(id, scopeOrgId(user), user.role);
   }
 
   @Get(':id/download')
   async download(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
     @CurrentUser() user: RequestUser,
     @Res() res: FastifyReply,
   ) {
-    const doc = await this.documentsService.findById(id, user.organizationId, user.role);
+    const doc = await this.documentsService.findById(id, scopeOrgId(user), user.role);
     const fileUrl = doc.fileUrl as string | null;
 
     if (!fileUrl) {

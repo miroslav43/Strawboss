@@ -85,11 +85,21 @@ export class GeocodeService {
   private async lookupCache(keys: string[]): Promise<Map<string, string | null>> {
     const map = new Map<string, string | null>();
     if (keys.length === 0) return map;
+    // F69: the keys go in as an `IN (...)` list of bind parameters. The previous
+    // `ANY(${keys}::text[])` handed drizzle a JS array, which it expands into a
+    // parameter LIST — `ANY(($1, $2)::text[])` is a record cast, so Postgres threw
+    // on EVERY call, the surrounding try/catch swallowed it, and neither the cache
+    // nor Nominatim was ever reached (the "near <locality>" label never worked).
+    const keyList = sql.join(
+      keys.map((k) => sql`${k}`),
+      sql`, `,
+    );
     const rows = (await this.drizzleProvider.db.execute(sql`
       SELECT coord_key AS "coordKey", locality
       FROM geocode_cache
-      WHERE coord_key = ANY(${keys}::text[])
-        AND geocoded_at > now() - ${sql.raw(`interval '${GeocodeService.CACHE_TTL_DAYS} days'`)}
+      WHERE coord_key IN (${keyList})
+        AND geocoded_at > now() - make_interval(days => ${GeocodeService.CACHE_TTL_DAYS})
+      LIMIT ${keys.length}
     `)) as unknown as { coordKey: string; locality: string | null }[];
     for (const r of rows) map.set(r.coordKey, r.locality);
     return map;

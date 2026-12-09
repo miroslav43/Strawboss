@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import type {
@@ -18,13 +18,39 @@ import { DEFAULT_LOCALE, LOCALE_BCP47 } from '@strawboss/types';
 
 /** T18 — drop GPS legs that imply > 130 km/h (noise) or > 5 km in one segment. */
 import { SPEED_CAP_MS, SEGMENT_CAP_M } from '../common/gps-noise';
-import { dateWindowClause, tsWindowClause } from '../common/season-range';
-import { depotStockBales } from '../common/depot-stock';
+import { seasonWindow, tsWindowClause, type DateWindow } from '../common/season-range';
+import {
+  DELIVERED_STATUSES,
+  TRIP_DELIVERY_INSTANT,
+  depotInboundBales,
+  depotOpeningBales,
+  depotOutboundBales,
+} from '../common/depot-stock';
+import {
+  DELIVERED_BALES_EXPR,
+  lossPercentage,
+  parcelDeliveredBales,
+  parcelLoadedBales,
+  parcelProducedBales,
+  romaniaDay,
+} from '../common/bale-flow-sql';
+import { trackFixClause } from '../common/gps-fix-filter';
+import { todayInRomania } from '../common/date';
 
 interface ReportDateRange {
   dateFrom?: string;
   dateTo?: string;
 }
+
+/**
+ * `DepotReport` plus the F48 flag. The flag is additive — the admin-web that is
+ * live today ignores unknown fields — so the shared `DepotReport` type does not
+ * have to change in lock-step with this service.
+ */
+type DepotReportRow = DepotReport & {
+  /** True when the real balance is below zero (inbound/outbound disagree). */
+  negativeStock: boolean;
+};
 
 /** Synthetic farm name for parcels not assigned to any farm. */
 const FARMLESS_NAME = 'Fără fermă';
@@ -44,18 +70,16 @@ function numberOrZero(v: unknown): number {
 export class ReportsService {
   constructor(private readonly drizzleProvider: DrizzleProvider) {}
 
-  private orgFilter(orgId: string | null, col: ReturnType<typeof sql>) {
-    return orgId !== null ? sql` AND ${col} = ${orgId}::uuid` : sql``;
-  }
-
   /**
-   * Date-range filter on a `DATE` column (bale_productions.production_date).
-   *
-   * Delegates to the shared helper so every window in the backend is built one
-   * way. A DATE has no timezone, so it compares against the bare strings.
+   * Org scope, FAIL CLOSED (F27). Every method takes a plain `string`: the
+   * controller resolves it with `requireOrgId`, and nothing here can read a
+   * missing organization as "all organizations" (the old form was an
+   * `orgId !== null ? filter : empty` ternary). These routes are admin/dispatcher
+   * only, so there is no cross-org caller that would need the unfiltered form.
    */
-  private productionDateFilter(range?: ReportDateRange) {
-    return dateWindowClause(sql`bp.production_date`, range);
+  private orgFilter(orgId: string, col: ReturnType<typeof sql>) {
+    if (!orgId) throw new ForbiddenException('No organization');
+    return sql` AND ${col} = ${orgId}::uuid`;
   }
 
   /**
@@ -81,19 +105,15 @@ export class ReportsService {
    * Parcels with no farm fall into a synthetic "Fără fermă" bucket.
    */
   async getFarmReports(
-    orgId: string | null,
+    orgId: string,
     range?: ReportDateRange,
     locale: Locale = DEFAULT_LOCALE,
   ): Promise<FarmReport[]> {
-    const prodFilter = this.productionDateFilter(range);
-    const loadedFilter = this.timestampRangeFilter(range, sql`bl.loaded_at`);
-    const deliveredFilter = this.timestampRangeFilter(
-      range,
-      sql`COALESCE(t2.delivered_at, t2.completed_at)`,
-    );
     const parcelOrg = this.orgFilter(orgId, sql`p.organization_id`);
-    const deliveredOrg = this.orgFilter(orgId, sql`t2.organization_id`);
 
+    // produced / loaded / delivered come from the ONE shared definition
+    // (common/bale-flow-sql.ts) that the dashboard and the hourly reconciliation
+    // read too, so a parcel no longer carries different numbers per screen.
     const result = await this.drizzleProvider.db.execute(sql`
       SELECT
         p.id AS parcel_id,
@@ -101,32 +121,14 @@ export class ReportsService {
         p.code AS parcel_code,
         p.farm_id AS farm_id,
         f.name AS farm_name,
-        COALESCE((
-          SELECT SUM(bp.bale_count)::int
-          FROM bale_productions bp
-          WHERE bp.parcel_id = p.id AND bp.deleted_at IS NULL
-            ${prodFilter}
-        ), 0) AS produced,
-        COALESCE((
-          SELECT SUM(bl.bale_count)::int
-          FROM bale_loads bl
-          JOIN trips t ON t.id = bl.trip_id
-          WHERE t.source_parcel_id = p.id
-            AND bl.deleted_at IS NULL AND t.deleted_at IS NULL
-            ${loadedFilter}
-        ), 0) AS loaded,
-        COALESCE((
-          SELECT SUM(t2.bale_count)::int
-          FROM trips t2
-          WHERE t2.source_parcel_id = p.id
-            AND t2.status IN ('delivered', 'completed')
-            AND t2.deleted_at IS NULL ${deliveredOrg}
-            ${deliveredFilter}
-        ), 0) AS delivered
+        ${parcelProducedBales(sql`p.id`, range)} AS produced,
+        ${parcelLoadedBales(sql`p.id`, range)} AS loaded,
+        ${parcelDeliveredBales(sql`p.id`, range)} AS delivered
       FROM parcels p
       LEFT JOIN farms f ON f.id = p.farm_id AND f.deleted_at IS NULL
       WHERE p.deleted_at IS NULL ${parcelOrg}
       ORDER BY p.name
+      LIMIT 5000
     `);
 
     const rows = result as unknown as Record<string, unknown>[];
@@ -146,7 +148,7 @@ export class ReportsService {
         produced,
         loaded,
         delivered,
-        lossPercentage: produced > 0 ? Math.max(0, ((produced - delivered) / produced) * 100) : 0,
+        lossPercentage: lossPercentage(produced, delivered),
       };
 
       let farm = farmsMap.get(key);
@@ -173,10 +175,7 @@ export class ReportsService {
 
     const farms = [...farmsMap.values()];
     for (const farm of farms) {
-      farm.lossPercentage =
-        farm.produced > 0
-          ? Math.max(0, ((farm.produced - farm.delivered) / farm.produced) * 100)
-          : 0;
+      farm.lossPercentage = lossPercentage(farm.produced, farm.delivered);
     }
 
     // Named farms alphabetically; the synthetic "no farm" bucket last.
@@ -199,49 +198,66 @@ export class ReportsService {
   /**
    * Stock per depot (delivery destination).
    *
-   * `total_stock` is a BALANCE and comes from the shared depot-stock expression
-   * (opening + inbound - outbound, keyed on the destination FK). It used to be
-   * a local copy joined on the free-text `t.destination_name = d.name` and
-   * unbounded in time — an accumulator that only ever grew, on a different
-   * definition of "this depot" than the delivery confirmation authorizes
-   * against.
+   * `total_stock` is a BALANCE: opening + inbound - outbound, keyed on the
+   * destination FK (common/depot-stock.ts), and — F48 — a balance AS AT THE END
+   * OF THE REPORT WINDOW, not the sum of whatever moved inside it. A report for
+   * 1–15 March used to add the opening balance to only that fortnight's
+   * movements and so reported a stock that existed on no day. The balance window
+   * therefore starts at the season's first day (or the beginning of time when no
+   * season was ever closed) and ends at the caller's `dateTo`; the opening
+   * balance is the season's, so the two never overlap.
+   *
+   * The figure is NOT clamped at zero any more. A negative balance means the
+   * inbound and outbound terms disagree about reality (a load recorded out of a
+   * depot with no matching delivery in), and hiding it as "0" is how nobody
+   * noticed. It is reported as it is, with `negativeStock: true`, so the UI can
+   * flag it. The season-close carry-forward is unaffected — it has its own
+   * clamped expression because `season_opening_balances` CHECKs `bale_count >= 0`.
    *
    * `received_in_period`, `arriving_now` and `delivery_count` are FLOW figures,
-   * so they stay inbound-only. All three are now bounded by the same window as
-   * the balance; `arriving_now` and `delivery_count` previously ignored the
-   * caller's range entirely, which is why a report for last March showed this
-   * morning's trucks.
+   * so they stay inbound-only and bounded by the caller's window itself (not the
+   * balance window): `arriving_now` and `delivery_count` previously ignored the
+   * range entirely, which is why a report for last March showed this morning's
+   * trucks.
    */
   async getDepotReports(
-    orgId: string | null,
+    orgId: string,
     range?: ReportDateRange,
     seasonYear?: number,
-  ): Promise<DepotReport[]> {
+  ): Promise<DepotReportRow[]> {
     const tripOrg = this.orgFilter(orgId, sql`t.organization_id`);
     const depotOrg = this.orgFilter(orgId, sql`d.organization_id`);
-    const receivedFilter = this.timestampRangeFilter(
-      range,
-      sql`COALESCE(t.delivered_at, t.completed_at)`,
-    );
+    const receivedFilter = this.timestampRangeFilter(range, TRIP_DELIVERY_INSTANT);
+
+    // The balance window: from the season start (opening balance's own day one)
+    // to the report's last day. Without a season there is no opening term, so it
+    // runs from the beginning of time.
+    const balanceWindow: DateWindow = {
+      dateFrom: seasonYear === undefined ? undefined : seasonWindow(seasonYear).dateFrom,
+      dateTo: range?.dateTo,
+    };
     const stockOpts = {
       depotIdExpr: sql`d.id`,
       depotCoordsExpr: sql`d.coords`,
       orgId,
-      window: range,
+      window: balanceWindow,
       seasonYear,
     };
+    const rawBalance = sql`(
+      ${depotOpeningBales(stockOpts)} + ${depotInboundBales(stockOpts)} - ${depotOutboundBales(stockOpts)}
+    )::int`;
 
     const result = await this.drizzleProvider.db.execute(sql`
       SELECT
         d.id AS depot_id,
         d.name AS depot_name,
         d.code AS depot_code,
-        ${depotStockBales(stockOpts)} AS total_stock,
+        ${rawBalance} AS total_stock,
         COALESCE((
           SELECT SUM(t.bale_count)::int
           FROM trips t
           WHERE t.destination_id = d.id
-            AND t.status IN ('delivered', 'completed')
+            AND t.status IN ${DELIVERED_STATUSES}
             AND t.deleted_at IS NULL ${tripOrg}
             ${receivedFilter}
         ), 0) AS received_in_period,
@@ -256,25 +272,30 @@ export class ReportsService {
           SELECT COUNT(*)::int
           FROM trips t
           WHERE t.destination_id = d.id
-            AND t.status IN ('delivered', 'completed')
+            AND t.status IN ${DELIVERED_STATUSES}
             AND t.deleted_at IS NULL ${tripOrg}
             ${receivedFilter}
         ), 0) AS delivery_count
       FROM delivery_destinations d
       WHERE d.deleted_at IS NULL ${depotOrg}
       ORDER BY d.name
+      LIMIT 2000
     `);
 
     const rows = result as unknown as Record<string, unknown>[];
-    return rows.map((row) => ({
-      depotId: row.depot_id as string,
-      depotName: row.depot_name as string,
-      depotCode: (row.depot_code as string) ?? '',
-      totalStock: numberOrZero(row.total_stock),
-      receivedInPeriod: numberOrZero(row.received_in_period),
-      arrivingNow: numberOrZero(row.arriving_now),
-      deliveryCount: numberOrZero(row.delivery_count),
-    }));
+    return rows.map((row) => {
+      const totalStock = numberOrZero(row.total_stock);
+      return {
+        depotId: row.depot_id as string,
+        depotName: row.depot_name as string,
+        depotCode: (row.depot_code as string) ?? '',
+        totalStock,
+        negativeStock: totalStock < 0,
+        receivedInPeriod: numberOrZero(row.received_in_period),
+        arrivingNow: numberOrZero(row.arriving_now),
+        deliveryCount: numberOrZero(row.delivery_count),
+      };
+    });
   }
 
   /**
@@ -282,13 +303,18 @@ export class ReportsService {
    * with gaps filled via generate_series. Optionally scoped to one farm.
    */
   async getTimeline(
-    orgId: string | null,
+    orgId: string,
     range?: ReportDateRange,
     farmId?: string,
   ): Promise<ReportTimelinePoint[]> {
     const MAX_RANGE_DAYS = 366;
-    if (range?.dateFrom && range?.dateTo) {
-      const spanDays = (Date.parse(range.dateTo) - Date.parse(range.dateFrom)) / 86_400_000;
+    // Upper bound: explicit dateTo, else TODAY IN ROMANIA. Neither the database's
+    // CURRENT_DATE (the session's zone, UTC) nor the process clock in UTC is the
+    // operational day: between 00:00 and 02:00/03:00 local time both still say
+    // "yesterday" (F144).
+    const effectiveTo = range?.dateTo ?? todayInRomania();
+    if (range?.dateFrom) {
+      const spanDays = (Date.parse(effectiveTo) - Date.parse(range.dateFrom)) / 86_400_000;
       if (spanDays < 0) {
         throw new BadRequestException('"dateFrom" must be ≤ "dateTo"');
       }
@@ -297,15 +323,18 @@ export class ReportsService {
       }
     }
 
-    // Upper bound: explicit dateTo, else the database's CURRENT_DATE — avoids
-    // a UTC-vs-local off-by-one that drops the current day for users ahead of UTC.
-    const toExpr = range?.dateTo ? sql`${range.dateTo}::date` : sql`CURRENT_DATE`;
+    const toExpr = sql`${effectiveTo}::date`;
     const fromExpr = range?.dateFrom ? sql`${range.dateFrom}::date` : sql`(${toExpr} - 29)`;
 
     const bpOrg = this.orgFilter(orgId, sql`bp.organization_id`);
+    const parcelOrg = this.orgFilter(orgId, sql`p.organization_id`);
     const tripOrg = this.orgFilter(orgId, sql`t.organization_id`);
     const farmFilter = farmId ? sql` AND p.farm_id = ${farmId}::uuid` : sql``;
 
+    // "loaded" and "delivered" are the SAME definitions as the farm report and
+    // the dashboard (common/bale-flow-sql.ts): a load belongs to the parcel on
+    // bale_loads.parcel_id, a delivery is the sound count at its delivery
+    // instant. The day each falls on is its day in Europe/Bucharest.
     const result = await this.drizzleProvider.db.execute(sql`
       WITH dates AS (
         SELECT generate_series(${fromExpr}, ${toExpr}, '1 day')::date AS d
@@ -322,22 +351,22 @@ export class ReportsService {
         COALESCE((
           SELECT SUM(bl.bale_count)::int
           FROM bale_loads bl
-          JOIN trips t ON t.id = bl.trip_id AND t.deleted_at IS NULL
-          JOIN parcels p ON p.id = t.source_parcel_id AND p.deleted_at IS NULL
-          WHERE bl.loaded_at::date = dates.d AND bl.deleted_at IS NULL
-            ${tripOrg} ${farmFilter}
+          JOIN parcels p ON p.id = bl.parcel_id AND p.deleted_at IS NULL
+          WHERE ${romaniaDay(sql`bl.loaded_at`)} = dates.d AND bl.deleted_at IS NULL
+            ${parcelOrg} ${farmFilter}
         ), 0) AS loaded,
         COALESCE((
-          SELECT SUM(t.bale_count)::int
+          SELECT SUM(${DELIVERED_BALES_EXPR})::int
           FROM trips t
           JOIN parcels p ON p.id = t.source_parcel_id AND p.deleted_at IS NULL
-          WHERE COALESCE(t.delivered_at, t.completed_at)::date = dates.d
-            AND t.status IN ('delivered', 'completed')
+          WHERE ${romaniaDay(TRIP_DELIVERY_INSTANT)} = dates.d
+            AND t.status IN ${DELIVERED_STATUSES}
             AND t.deleted_at IS NULL
             ${tripOrg} ${farmFilter}
         ), 0) AS delivered
       FROM dates
       ORDER BY dates.d ASC
+      LIMIT ${MAX_RANGE_DAYS + 1}
     `);
 
     const rows = result as unknown as Record<string, unknown>[];
@@ -353,13 +382,14 @@ export class ReportsService {
    * T18 — bulk per-truck-per-day distance, derived from machine_location_events.
    *
    * Sums pairwise `ST_DistanceSphere` legs between consecutive GPS samples
-   * per (machine, UTC day). GPS noise is suppressed by dropping any leg that
+   * per (machine, Bucharest day). GPS noise is suppressed by dropping any leg that
    * (a) covers > 5 km in a single segment, or (b) implies a speed > 130 km/h
-   * for the inter-sample dt. Scoped by `machines.organization_id` since
+   * for the inter-sample dt. Presence-alarm fixes count only when GNSS-grade
+   * (`trackFixClause`, F40). Scoped by `machines.organization_id` since
    * `machine_location_events` has no org column. Range capped at 90 days.
    */
   async getTruckDistance(
-    orgId: string | null,
+    orgId: string,
     params: { from: string; to: string; machineId?: string },
   ): Promise<TruckDistanceRow[]> {
     const fromDate = new Date(params.from);
@@ -378,15 +408,18 @@ export class ReportsService {
       throw new BadRequestException('Range cannot exceed 90 days');
     }
 
-    const orgFilter = orgId !== null ? sql`AND m.organization_id = ${orgId}::uuid` : sql``;
+    const orgFilter = this.orgFilter(orgId, sql`m.organization_id`);
     const machineFilter = params.machineId ? sql`AND m.id = ${params.machineId}::uuid` : sql``;
+    // Bucharest-anchored bounds (`from 00:00` .. `to + 1 day 00:00` local time),
+    // the same convention as every other window in the backend.
+    const window = tsWindowClause(sql`mle.recorded_at`, { dateFrom: params.from, dateTo: params.to });
 
     const result = (await this.drizzleProvider.db.execute(sql`
       WITH pts AS (
         SELECT
           mle.machine_id,
           mle.operator_id,
-          (mle.recorded_at AT TIME ZONE 'UTC')::date AS day,
+          ${romaniaDay(sql`mle.recorded_at`)} AS day,
           mle.recorded_at,
           ST_SetSRID(ST_MakePoint(mle.lon, mle.lat), 4326) AS geom
         FROM machine_location_events mle
@@ -395,9 +428,8 @@ export class ReportsService {
           AND m.machine_type = 'truck'
           ${orgFilter}
           ${machineFilter}
-          AND mle.recorded_at >= ${params.from}::date
-          AND mle.recorded_at <  (${params.to}::date + INTERVAL '1 day')
-          AND (mle.source IS NULL OR mle.source <> 'checkin')
+          ${window}
+          ${trackFixClause(sql`mle.source`, sql`mle.accuracy_m`)}
       ),
       pairwise AS (
         SELECT
@@ -416,6 +448,21 @@ export class ReportsService {
             ELSE leg_m
           END AS leg_m
         FROM pairwise
+      ),
+      -- The operator who reported most fixes for each (truck, day), computed ONCE
+      -- per pair. This used to be a scalar subquery correlated on every output
+      -- row, re-reading the whole pts CTE for each (truck, day) (F145).
+      op_counts AS (
+        SELECT p2.machine_id, p2.day, u.full_name, COUNT(*) AS n
+        FROM pts p2
+        LEFT JOIN users u ON u.id = p2.operator_id
+        WHERE p2.operator_id IS NOT NULL
+        GROUP BY p2.machine_id, p2.day, u.full_name
+      ),
+      op_top AS (
+        SELECT DISTINCT ON (machine_id, day) machine_id, day, full_name
+        FROM op_counts
+        ORDER BY machine_id, day, n DESC, full_name
       )
       SELECT
         c.machine_id AS "machineId",
@@ -424,21 +471,13 @@ export class ReportsService {
         c.day::text AS "date",
         ROUND((SUM(c.leg_m) / 1000.0)::numeric, 2)::float AS "distanceKm",
         COUNT(*)::int AS "pointCount",
-        (
-          SELECT u.full_name
-          FROM pts p2
-          LEFT JOIN users u ON u.id = p2.operator_id
-          WHERE p2.machine_id = c.machine_id
-            AND p2.day = c.day
-            AND p2.operator_id IS NOT NULL
-          GROUP BY u.full_name
-          ORDER BY COUNT(*) DESC
-          LIMIT 1
-        ) AS "operatorName"
+        ot.full_name AS "operatorName"
       FROM clean c
       JOIN machines m ON m.id = c.machine_id
-      GROUP BY c.machine_id, m.internal_code, m.registration_plate, c.day
+      LEFT JOIN op_top ot ON ot.machine_id = c.machine_id AND ot.day = c.day
+      GROUP BY c.machine_id, m.internal_code, m.registration_plate, c.day, ot.full_name
       ORDER BY c.day, "machineCode"
+      LIMIT 20000
     `)) as unknown as TruckDistanceRow[];
 
     return result.map((r) => ({
@@ -458,7 +497,7 @@ export class ReportsService {
    * of the truck. Trucks only; same noise suppression; range capped at 90 days.
    */
   async getOperatorDistance(
-    orgId: string | null,
+    orgId: string,
     params: { from: string; to: string; operatorId?: string },
   ): Promise<OperatorDistanceRow[]> {
     const fromDate = new Date(params.from);
@@ -477,16 +516,17 @@ export class ReportsService {
       throw new BadRequestException('Range cannot exceed 90 days');
     }
 
-    const orgFilter = orgId !== null ? sql`AND m.organization_id = ${orgId}::uuid` : sql``;
+    const orgFilter = this.orgFilter(orgId, sql`m.organization_id`);
     const operatorFilter = params.operatorId
       ? sql`AND mle.operator_id = ${params.operatorId}::uuid`
       : sql``;
+    const window = tsWindowClause(sql`mle.recorded_at`, { dateFrom: params.from, dateTo: params.to });
 
     const result = (await this.drizzleProvider.db.execute(sql`
       WITH pts AS (
         SELECT
           mle.operator_id,
-          (mle.recorded_at AT TIME ZONE 'UTC')::date AS day,
+          ${romaniaDay(sql`mle.recorded_at`)} AS day,
           mle.recorded_at,
           ST_SetSRID(ST_MakePoint(mle.lon, mle.lat), 4326) AS geom
         FROM machine_location_events mle
@@ -496,9 +536,8 @@ export class ReportsService {
           AND mle.operator_id IS NOT NULL
           ${orgFilter}
           ${operatorFilter}
-          AND mle.recorded_at >= ${params.from}::date
-          AND mle.recorded_at <  (${params.to}::date + INTERVAL '1 day')
-          AND (mle.source IS NULL OR mle.source <> 'checkin')
+          ${window}
+          ${trackFixClause(sql`mle.source`, sql`mle.accuracy_m`)}
       ),
       pairwise AS (
         SELECT
@@ -528,6 +567,7 @@ export class ReportsService {
       LEFT JOIN users u ON u.id = c.operator_id
       GROUP BY c.operator_id, u.full_name, c.day
       ORDER BY c.day, "operatorName"
+      LIMIT 20000
     `)) as unknown as OperatorDistanceRow[];
 
     return result.map((r) => ({
@@ -541,22 +581,23 @@ export class ReportsService {
 
   /**
    * T18 — "today / this week" km summary per truck. One row per truck in the
-   * org with both totals (week starts Monday in UTC). Used by the Machines
-   * admin page for at-a-glance columns.
+   * org with both totals (the week starts on Monday, "today" is today in
+   * Romania — F144). Used by the Machines admin page for at-a-glance columns.
    */
-  async getTruckDistanceSummary(orgId: string | null): Promise<TruckDistanceSummary[]> {
-    const orgFilter = orgId !== null ? sql`AND m.organization_id = ${orgId}::uuid` : sql``;
+  async getTruckDistanceSummary(orgId: string): Promise<TruckDistanceSummary[]> {
+    const orgFilter = this.orgFilter(orgId, sql`m.organization_id`);
+    const today = todayInRomania();
 
     const result = (await this.drizzleProvider.db.execute(sql`
       WITH bounds AS (
         SELECT
-          date_trunc('week', CURRENT_DATE)::date AS week_start,
-          CURRENT_DATE AS today
+          date_trunc('week', ${today}::date::timestamp)::date AS week_start,
+          ${today}::date AS today
       ),
       pts AS (
         SELECT
           mle.machine_id,
-          (mle.recorded_at AT TIME ZONE 'UTC')::date AS day,
+          ${romaniaDay(sql`mle.recorded_at`)} AS day,
           mle.recorded_at,
           ST_SetSRID(ST_MakePoint(mle.lon, mle.lat), 4326) AS geom
         FROM machine_location_events mle
@@ -564,9 +605,9 @@ export class ReportsService {
         WHERE m.deleted_at IS NULL
           AND m.machine_type = 'truck'
           ${orgFilter}
-          AND mle.recorded_at >= b.week_start
-          AND mle.recorded_at <  (b.today + INTERVAL '1 day')
-          AND (mle.source IS NULL OR mle.source <> 'checkin')
+          AND mle.recorded_at >= (b.week_start::timestamp AT TIME ZONE 'Europe/Bucharest')
+          AND mle.recorded_at <  ((b.today + 1)::timestamp AT TIME ZONE 'Europe/Bucharest')
+          ${trackFixClause(sql`mle.source`, sql`mle.accuracy_m`)}
       ),
       pairwise AS (
         SELECT
@@ -589,7 +630,7 @@ export class ReportsService {
       per_truck AS (
         SELECT
           machine_id,
-          ROUND((SUM(CASE WHEN day = CURRENT_DATE THEN leg_m ELSE 0 END) / 1000.0)::numeric, 2)::float AS km_today,
+          ROUND((SUM(CASE WHEN day = ${today}::date THEN leg_m ELSE 0 END) / 1000.0)::numeric, 2)::float AS km_today,
           ROUND((SUM(leg_m) / 1000.0)::numeric, 2)::float AS km_this_week
         FROM clean
         GROUP BY machine_id
@@ -603,6 +644,7 @@ export class ReportsService {
       WHERE m.deleted_at IS NULL
         AND m.machine_type = 'truck'
         ${orgFilter}
+      LIMIT 5000
     `)) as unknown as TruckDistanceSummary[];
 
     return result.map((r) => ({
@@ -623,7 +665,7 @@ export class ReportsService {
    * Range is capped at 366 days to keep the periods CTE bounded.
    */
   async getConnectedHours(
-    orgId: string | null,
+    orgId: string,
     params: { from: string; to: string; groupBy: ConnectedHoursGroupBy },
   ): Promise<ConnectedHoursReport> {
     const fromDate = new Date(params.from);
@@ -642,7 +684,7 @@ export class ReportsService {
       throw new BadRequestException('Range cannot exceed 366 days');
     }
 
-    const orgFilter = orgId !== null ? sql`AND s.organization_id = ${orgId}::uuid` : sql``;
+    const orgFilter = this.orgFilter(orgId, sql`s.organization_id`);
 
     // Hard-coded SQL fragments per groupBy value (defense-in-depth: removes
     // any interpolation of user-controlled strings into date_trunc / interval
@@ -704,6 +746,7 @@ export class ReportsService {
       GROUP BY u.id, u.full_name, u.role, o.period_start
       HAVING SUM(EXTRACT(EPOCH FROM (o.hi - o.lo))) > 0
       ORDER BY u.full_name, o.period_start
+      LIMIT 50000
     `)) as unknown as ConnectedHoursRow[];
 
     return {

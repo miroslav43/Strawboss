@@ -7,6 +7,8 @@ import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import Handlebars from 'handlebars';
 import { DrizzleProvider } from '../../database/drizzle.provider';
 import { DocumentsService } from '../documents.service';
+import { GeneratedPdfStore } from '../generated-pdf-store';
+import { renderHtmlToPdf } from '../pdf-render';
 import {
   DocumentType,
   DocumentStatus,
@@ -35,6 +37,7 @@ export class CmrService {
   constructor(
     private readonly drizzleProvider: DrizzleProvider,
     private readonly documentsService: DocumentsService,
+    private readonly pdfStore: GeneratedPdfStore,
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger,
   ) {
     const templatePath = join(__dirname, 'templates', 'cmr.hbs');
@@ -50,8 +53,9 @@ export class CmrService {
    * stage=2: Final document at destination — all fields including receiver signature.
    *          Finds and updates the existing partial document, or creates a new one.
    */
-  async generateCmr(tripId: string, orgId: string | null, stage: 1 | 2 = 2) {
+  async generateCmr(tripId: string, callerOrgId: string | null, stage: 1 | 2 = 2) {
     // 1. Fetch trip data (scoped to org to prevent cross-org data leakage)
+    let orgId: string | null = callerOrgId;
     const tripConditions: ReturnType<typeof sql>[] = [
       sql`id = ${tripId}::uuid`,
       sql`deleted_at IS NULL`,
@@ -67,6 +71,11 @@ export class CmrService {
       throw new NotFoundException(`Trip ${tripId} not found`);
     }
     const trip = trips[0];
+    // A caller with no organization (a super_admin, via the controller) used to
+    // create the document with `organization_id = NULL`, which no org admin can
+    // ever see — and later `updateStatus(…, orgId=null)` matched it with no org
+    // filter at all. The document belongs to the TRIP's organization (F27).
+    if (!orgId) orgId = (trip.organization_id as string | null) ?? null;
 
     // 2. Fetch related data
     const [parcelResult, truckResult, driverResult, baleLoadsResult, loaderOperatorResult] =
@@ -293,43 +302,23 @@ export class CmrService {
         baleLoadCount: baleLoads.length,
       });
 
-      // 5. Render PDF with Puppeteer.
-      // In Docker (Alpine) there is no bundled Chrome — PUPPETEER_EXECUTABLE_PATH
-      // points at the system Chromium installed in the image. Unset locally,
-      // where Puppeteer falls back to its own downloaded browser.
-      const puppeteer = await import('puppeteer');
-      const browser = await puppeteer.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox'],
-        executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+      // 5. Render the PDF. Chromium use is serialized + time-boxed in
+      //    documents/pdf-render.ts (F151): a burst of CMR jobs can no longer put
+      //    several browsers into a 1 GiB container at once, and a hung page
+      //    cannot hold a worker forever.
+      const pdfBuffer = await renderHtmlToPdf(html, {
+        margin: { top: '15mm', bottom: '15mm', left: '10mm', right: '10mm' },
       });
-      let pdfBuffer: Uint8Array;
-      try {
-        const page = await browser.newPage();
-        // Block every outbound request from the rendered page. The CMR template
-        // only needs inline data: resources; any http/https/file URL that slips
-        // into a signature field must not be fetched (SSRF / data exfil).
-        await page.setRequestInterception(true);
-        page.on('request', (req) => {
-          const url = req.url();
-          const allowed =
-            url.startsWith('data:') || url.startsWith('about:') || url.startsWith('blob:');
-          (allowed ? req.continue() : req.abort()).catch(() => {});
-        });
-        await page.setContent(html, { waitUntil: 'networkidle0' });
-        pdfBuffer = await page.pdf({
-          format: 'A4',
-          printBackground: true,
-          margin: { top: '15mm', bottom: '15mm', left: '10mm', right: '10mm' },
-        });
-      } finally {
-        await browser.close().catch(() => {});
-      }
 
-      // 6. Store PDF — for now save as base64 data URL (TODO: Supabase Storage)
-      const fileUrl = `data:application/pdf;base64,${Buffer.from(pdfBuffer).toString('base64')}`;
+      // 6. Store the PDF as a FILE under uploads/cmr/ and keep only its short
+      //    path in `documents.file_url` (F52). It used to be a base64 data URL in
+      //    the row, which GET /documents then shipped to the browser, ~100 KB
+      //    per CMR, for up to 1000 rows at a time.
+      const stored = await this.pdfStore.savePdf(pdfBuffer, 'cmr');
+      const fileUrl = stored.url;
 
       await this.documentsService.updateStatus(docId, orgId, finalStatus, fileUrl);
+      await this.documentsService.setFileSize(docId, orgId, stored.sizeBytes);
 
       this.winston.log(
         'flow',

@@ -16,6 +16,7 @@ import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { RequestUser } from '../auth/auth.guard';
 import { SeasonsService } from '../seasons/seasons.service';
+import { requireOrgId } from '../common/org-scope';
 
 @Roles(UserRole.admin, UserRole.dispatcher)
 @Controller('reports')
@@ -43,7 +44,7 @@ export class ReportsController {
     @Query(new ZodValidationPipe(reportQuerySchema)) query: ReportQuery,
   ) {
     return this.reportsService.getFarmReports(
-      user.organizationId,
+      requireOrgId(user),
       this.window(user, query),
       user.locale,
     );
@@ -55,7 +56,7 @@ export class ReportsController {
     @Query(new ZodValidationPipe(reportQuerySchema)) query: ReportQuery,
   ) {
     return this.reportsService.getDepotReports(
-      user.organizationId,
+      requireOrgId(user),
       this.window(user, query),
       this.seasons.resolveYear(user.organizationId, user.activeSeasonYear, query),
     );
@@ -67,7 +68,7 @@ export class ReportsController {
     @Query(new ZodValidationPipe(reportQuerySchema)) query: ReportQuery,
   ) {
     return this.reportsService.getTimeline(
-      user.organizationId,
+      requireOrgId(user),
       this.window(user, query),
       query.farmId,
     );
@@ -82,13 +83,13 @@ export class ReportsController {
     @CurrentUser() user: RequestUser,
     @Query(new ZodValidationPipe(truckDistanceQuerySchema)) query: TruckDistanceQuery,
   ) {
-    return this.reportsService.getTruckDistance(user.organizationId, query);
+    return this.reportsService.getTruckDistance(requireOrgId(user), query);
   }
 
   /** T18 — "today / this week" per-truck km summary for the Machines admin page. */
   @Get('truck-distance/summary')
   getTruckDistanceSummary(@CurrentUser() user: RequestUser) {
-    return this.reportsService.getTruckDistanceSummary(user.organizationId);
+    return this.reportsService.getTruckDistanceSummary(requireOrgId(user));
   }
 
   /**
@@ -100,7 +101,7 @@ export class ReportsController {
     @CurrentUser() user: RequestUser,
     @Query(new ZodValidationPipe(operatorDistanceQuerySchema)) query: OperatorDistanceQuery,
   ) {
-    return this.reportsService.getOperatorDistance(user.organizationId, query);
+    return this.reportsService.getOperatorDistance(requireOrgId(user), query);
   }
 
   /**
@@ -115,6 +116,6 @@ export class ReportsController {
     @CurrentUser() user: RequestUser,
     @Query(new ZodValidationPipe(connectedHoursQuerySchema)) query: ConnectedHoursQuery,
   ) {
-    return this.reportsService.getConnectedHours(user.organizationId, query);
+    return this.reportsService.getConnectedHours(requireOrgId(user), query);
   }
 }

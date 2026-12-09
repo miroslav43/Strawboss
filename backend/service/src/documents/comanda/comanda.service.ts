@@ -7,6 +7,7 @@ import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import Handlebars from 'handlebars';
 import { DrizzleProvider } from '../../database/drizzle.provider';
 import { DocumentsService } from '../documents.service';
+import { renderHtmlToPdf } from '../pdf-render';
 import { UploadsService } from '../../uploads/uploads.service';
 import { DocumentType, DocumentStatus, DEFAULT_LOCALE, LOCALE_BCP47 } from '@strawboss/types';
 import { tServer } from '../../common';
@@ -216,47 +217,33 @@ export class ComandaService {
       orgName: r.org_name,
     });
 
-    // Render with Puppeteer (same SSRF-guarded launch as the CMR generator).
-    const puppeteer = await import('puppeteer');
-    const browser = await puppeteer.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
-      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+    // Render through the shared, concurrency-capped and time-boxed Chromium
+    // gate (documents/pdf-render.ts, F151) — same SSRF-guarded page as the CMR.
+    const pdfBuffer = await renderHtmlToPdf(html, {
+      margin: { top: '15mm', bottom: '15mm', left: '15mm', right: '15mm' },
     });
-    let pdfBuffer: Uint8Array;
-    try {
-      const page = await browser.newPage();
-      await page.setRequestInterception(true);
-      page.on('request', (req) => {
-        const url = req.url();
-        const allowed =
-          url.startsWith('data:') || url.startsWith('about:') || url.startsWith('blob:');
-        (allowed ? req.continue() : req.abort()).catch(() => {});
-      });
-      await page.setContent(html, { waitUntil: 'networkidle0' });
-      pdfBuffer = await page.pdf({
-        format: 'A4',
-        printBackground: true,
-        margin: { top: '15mm', bottom: '15mm', left: '15mm', right: '15mm' },
-      });
-    } finally {
-      await browser.close().catch(() => {});
-    }
 
-    const saved = await this.uploads.saveComanda(Buffer.from(pdfBuffer));
+    const saved = await this.uploads.saveComanda(pdfBuffer);
 
-    // One comandă per request — retire the previous before inserting the new one.
-    await this.documentsService.softDeleteByTripRequest(orgId, requestId, DocumentType.comanda);
-    const docResult = (await this.documentsService.create(orgId, {
-      tripRequestId: requestId,
-      documentType: DocumentType.comanda,
-      title: `${labels.docTitleWord} ${orderNo}`,
-      status: DocumentStatus.generated,
-      fileUrl: saved.url,
-      fileSizeBytes: saved.sizeBytes,
-      mimeType: 'application/pdf',
-      metadata: { orderNo, beneficiaryId: r.beneficiary_id },
-    })) as unknown as { id: string }[];
+    // One comandă per request — retire the previous and insert the new one in ONE
+    // transaction under an advisory lock (F153). As two separate statements a
+    // double click could leave two active comenzi, and a failure in between left
+    // none.
+    const docResult = (await this.documentsService.replaceForTripRequest(
+      orgId,
+      requestId,
+      DocumentType.comanda,
+      {
+        tripRequestId: requestId,
+        documentType: DocumentType.comanda,
+        title: `${labels.docTitleWord} ${orderNo}`,
+        status: DocumentStatus.generated,
+        fileUrl: saved.url,
+        fileSizeBytes: saved.sizeBytes,
+        mimeType: 'application/pdf',
+        metadata: { orderNo, beneficiaryId: r.beneficiary_id },
+      },
+    )) as unknown as { id: string }[];
 
     this.winston.log('flow', `Comandă generated: order=${orderNo}`, {
       context: 'ComandaService',

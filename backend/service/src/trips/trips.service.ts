@@ -22,7 +22,7 @@ import { todayInRomania } from '../common/date';
 import { SeasonsService } from '../seasons/seasons.service';
 import { clampInt } from '../common/clamp';
 import { dateWindowClause, seasonWindow, tsWindowClause } from '../common/season-range';
-import { SEGMENT_CAP_M, SPEED_CAP_MS } from '../common/gps-noise';
+import { tripGpsDistanceKmExpr } from '../common/trip-distance-sql';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DeliveryDestinationsService } from '../delivery-destinations/delivery-destinations.service';
 import { ParcelsService } from '../parcels/parcels.service';
@@ -2077,33 +2077,11 @@ export class TripsService implements OnModuleInit {
    * kilometres of every trip the operator closes.
    */
   private gpsDistanceKmExpr() {
-    return sql`(
-      SELECT ROUND((COALESCE(SUM(
-        -- Drop GPS noise using the SAME caps as reports.service.ts, from the
-        -- shared gps-noise constants — hardcoding them here is how arrive()
-        -- and the reports end up disagreeing on a trip's distance.
-        CASE
-          WHEN leg_m IS NULL OR dt_s IS NULL OR dt_s = 0 THEN 0
-          WHEN leg_m > ${SEGMENT_CAP_M} THEN 0
-          WHEN (leg_m / dt_s) > ${SPEED_CAP_MS} THEN 0
-          ELSE leg_m
-        END
-      ), 0) / 1000.0)::numeric, 2)
-      FROM (
-        SELECT
-          ST_DistanceSphere(LAG(geom) OVER w, geom) AS leg_m,
-          EXTRACT(EPOCH FROM (recorded_at - LAG(recorded_at) OVER w)) AS dt_s
-        FROM (
-          SELECT recorded_at,
-                 ST_SetSRID(ST_MakePoint(lon, lat), 4326) AS geom
-          FROM machine_location_events
-          WHERE machine_id = t.truck_id
-            AND recorded_at >= t.departure_at
-            AND recorded_at <= NOW()
-        ) pts
-        WINDOW w AS (ORDER BY recorded_at)
-      ) pairwise
-    )`;
+    // One expression for arrive(), the depot-operator paths and the hourly
+    // recompute (common/trip-distance-sql.ts): same noise caps, and the same
+    // presence-fix rule as the km reports (a 'checkin' fix counts only when
+    // GNSS-grade, accuracy_m < 100 — F40/F49).
+    return tripGpsDistanceKmExpr();
   }
 
   async arrive(id: string, orgId: string | null, _dto: ArriveDto) {

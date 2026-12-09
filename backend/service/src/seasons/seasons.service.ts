@@ -19,7 +19,12 @@ import {
   tsWindowClause,
   type DateWindow,
 } from '../common/season-range';
-import { depotStockBales, depotStockNetWeight } from '../common/depot-stock';
+import {
+  depotInboundBales,
+  depotOutboundBales,
+  depotStockBales,
+  depotStockNetWeight,
+} from '../common/depot-stock';
 
 /**
  * How long a device may be silent before closing a season is flagged as risky.
@@ -34,6 +39,53 @@ const DEVICE_SILENT_HOURS = 24;
 
 /** Matches the AuthGuard user-context TTL — a season changes once a year. */
 const ACTIVE_YEAR_TTL_MS = 60_000;
+
+/**
+ * How long the "earliest year with data" picker bound is reused (F145).
+ *
+ * `GET /seasons` runs on every page load of the admin and, for an org that has
+ * never closed a season, answered with a fresh `MIN(created_at)` scan over the
+ * org's trips each time. The value only ever moves when a trip OLDER than every
+ * existing one is inserted (never, in practice) — it only needs to be right to
+ * the year, so a few minutes of staleness is invisible. Per-replica and
+ * deliberately NOT invalidated across replicas: a stale picker bound is harmless,
+ * unlike the active season, which has its own generation-token cache above.
+ */
+const EARLIEST_YEAR_TTL_MS = 10 * 60_000;
+
+/**
+ * The season an admin may close NEXT, or `null` when none is finished yet.
+ *
+ * Closing sets `active_season_year = year + 1`, so closing anything other than
+ * the next season in line either re-opens a finished year as "active" (closing
+ * 2025 while 2026 is active drags the read default BACK to 2026) or skips one.
+ * The rule (F50):
+ *
+ *   * a season already closed once points at itself: `active_season_year` IS the
+ *     season currently being worked, and the next one to close;
+ *   * an organization that has never closed anything is "in" the current
+ *     calendar year (see `resolveSeasonYear`), so the first one to close is the
+ *     year that just finished — `current - 1`.
+ *
+ * Either way only a FINISHED year (`< current`) qualifies.
+ */
+export function nextClosableYear(activeSeasonYear: number | null | undefined): number | null {
+  const current = currentSeasonYear();
+  const candidate =
+    activeSeasonYear === null || activeSeasonYear === undefined ? current - 1 : activeSeasonYear;
+  return candidate < current && candidate >= SEASON_MIN_YEAR ? candidate : null;
+}
+
+/**
+ * What the pre-flight returns on top of `SeasonPreflight`. All additive: the
+ * admin-web that is live ignores unknown fields.
+ */
+export interface SeasonPreflightDetail extends SeasonPreflight {
+  /** The blocking trips, by status — so the admin knows WHAT to finish or cancel. */
+  openTripsByStatus: Record<string, number>;
+  /** Depots whose real balance is below zero; they carry forward as 0. Warns, never blocks. */
+  negativeStockDepots: number;
+}
 
 interface SeasonActor {
   userId: string;
@@ -69,6 +121,9 @@ export class SeasonsService {
     string,
     { at: number; gen: number; year: number | undefined }
   >();
+
+  /** Per-org `earliestDataYear`, short TTL (see EARLIEST_YEAR_TTL_MS). */
+  private readonly earliestYearCache = new Map<string, { at: number; year: number }>();
 
   constructor(
     private readonly drizzleProvider: DrizzleProvider,
@@ -190,8 +245,17 @@ export class SeasonsService {
     return this.resolveYear(orgId, activeSeasonYear);
   }
 
-  /** Seasons this org can show in a picker, plus which ones are frozen. */
-  async getContext(orgId: string, activeSeasonYear: number | null): Promise<SeasonContext> {
+  /**
+   * Seasons this org can show in a picker, plus which ones are frozen.
+   *
+   * `closableYear` (additive) is the season the admin may close next, per
+   * `nextClosableYear` — the admin UI derives it as `activeYear - 1`, which is
+   * right for the first close and wrong from the second on.
+   */
+  async getContext(
+    orgId: string,
+    activeSeasonYear: number | null,
+  ): Promise<SeasonContext & { closableYear: number | null }> {
     const rows = (await this.db.execute(
       sql`SELECT year, status FROM organization_seasons
            WHERE organization_id = ${orgId}::uuid
@@ -211,17 +275,24 @@ export class SeasonsService {
       activeSeasonYear: resolveSeasonYear(undefined, activeSeasonYear),
       availableYears: seasonYearRange(earliest),
       closedYears,
+      closableYear: nextClosableYear(activeSeasonYear),
     };
   }
 
   private async earliestDataYear(orgId: string): Promise<number> {
+    const now = Date.now();
+    const cached = this.earliestYearCache.get(orgId);
+    if (cached && now - cached.at < EARLIEST_YEAR_TTL_MS) return cached.year;
+
     const rows = (await this.db.execute(
       sql`SELECT EXTRACT(YEAR FROM MIN(created_at) AT TIME ZONE 'Europe/Bucharest')::int AS value
             FROM trips
            WHERE organization_id = ${orgId}::uuid AND deleted_at IS NULL`,
     )) as unknown as { value: number | null }[];
-    const year = rows[0]?.value;
-    return year == null ? currentSeasonYear() : Number(year);
+    const raw = rows[0]?.value;
+    const year = raw == null ? currentSeasonYear() : Number(raw);
+    this.earliestYearCache.set(orgId, { at: now, year });
+    return year;
   }
 
   /**
@@ -338,7 +409,7 @@ export class SeasonsService {
     orgId: string,
     year: number,
     executor: Executor = this.db,
-  ): Promise<SeasonPreflight> {
+  ): Promise<SeasonPreflightDetail> {
     const window = seasonWindow(year);
     const current = currentSeasonYear();
 
@@ -354,17 +425,27 @@ export class SeasonsService {
         message: `Sezonul ${year} este deja închis.`,
       });
     }
+    // The server-side order check (F50). The UI only ever offers one year, but
+    // the endpoint takes any, and `close()` sets `active_season_year = year + 1`
+    // unconditionally — closing a year other than the next one in line moves the
+    // read default to the wrong season for the whole organization. Checked here
+    // (not only in close()) so the preview the admin reads says the same thing
+    // the close would.
+    await this.assertNextInLine(orgId, year, executor);
 
-    const [openTrips, devicesNotCheckedIn, unacknowledgedAlerts, parcelsToReset] =
+    const [openTripRows, devicesNotCheckedIn, unacknowledgedAlerts, parcelsToReset] =
       await Promise.all([
-        this.scalar(
-          sql`
-          SELECT COUNT(*)::int AS value FROM trips t
+        (async () =>
+          (await executor.execute(
+            sql`
+          SELECT t.status::text AS status, COUNT(*)::int AS n FROM trips t
            WHERE t.deleted_at IS NULL
              AND t.status NOT IN ('completed'::trip_status, 'cancelled'::trip_status)
              AND t.organization_id = ${orgId}::uuid
-             ${tsWindowClause(sql`t.created_at`, window)}`,
-        ),
+             ${tsWindowClause(sql`t.created_at`, window)}
+           GROUP BY t.status
+           LIMIT 50`,
+          )) as unknown as { status: string; n: number }[])(),
         this.scalar(
           sql`
           SELECT COUNT(*)::int AS value FROM devices
@@ -372,6 +453,7 @@ export class SeasonsService {
              AND organization_id = ${orgId}::uuid
              AND (last_checkin_at IS NULL
                   OR last_checkin_at < NOW() - INTERVAL '${sql.raw(String(DEVICE_SILENT_HOURS))} hours')`,
+          executor,
         ),
         this.scalar(
           sql`
@@ -379,6 +461,7 @@ export class SeasonsService {
            WHERE a.is_acknowledged = false
              AND a.organization_id = ${orgId}::uuid
              ${tsWindowClause(sql`a.created_at`, window)}`,
+          executor,
         ),
         this.scalar(
           sql`
@@ -386,8 +469,13 @@ export class SeasonsService {
            WHERE deleted_at IS NULL
              AND organization_id = ${orgId}::uuid
              AND harvest_status IS DISTINCT FROM 'planned'::harvest_status`,
+          executor,
         ),
       ]);
+
+    const openTripsByStatus: Record<string, number> = {};
+    for (const row of openTripRows) openTripsByStatus[row.status] = Number(row.n);
+    const openTrips = Object.values(openTripsByStatus).reduce((sum, n) => sum + n, 0);
 
     const depots = await this.closingDepotStock(orgId, year, executor);
     const withStock = depots.filter((d) => d.baleCount > 0);
@@ -395,10 +483,12 @@ export class SeasonsService {
     return {
       year,
       openTrips,
+      openTripsByStatus,
       devicesNotCheckedIn,
       unacknowledgedAlerts,
       depotsWithStock: withStock.length,
       balesCarriedForward: withStock.reduce((sum, d) => sum + d.baleCount, 0),
+      negativeStockDepots: depots.filter((d) => d.rawBaleBalance < 0).length,
       parcelsToReset,
       // Open trips BLOCK: a season that is closed to writes cannot accept the
       // transitions those trips still need, so closing over them would strand a
@@ -407,6 +497,35 @@ export class SeasonsService {
       // how many there are.
       canClose: openTrips === 0,
     };
+  }
+
+  /**
+   * `year` must be the next season in line (see `nextClosableYear`), read from
+   * the database inside the same executor — a close runs this INSIDE its
+   * transaction, under the per-org advisory lock, so the active season it checks
+   * is the one it is about to overwrite.
+   */
+  private async assertNextInLine(
+    orgId: string,
+    year: number,
+    executor: Executor = this.db,
+  ): Promise<void> {
+    const rows = (await executor.execute(
+      sql`SELECT active_season_year AS value FROM organizations
+           WHERE id = ${orgId}::uuid AND deleted_at IS NULL LIMIT 1`,
+    )) as unknown as { value: number | null }[];
+    const raw = rows[0]?.value;
+    const expected = nextClosableYear(raw == null ? null : Number(raw));
+    if (expected === null || year !== expected) {
+      throw new BadRequestException({
+        error: 'season_out_of_order',
+        message:
+          expected === null
+            ? `Sezonul ${year} nu poate fi închis acum: nu există niciun sezon încheiat de închis.`
+            : `Sezonul ${year} nu este următorul de închis. Următorul sezon de închis este ${expected}.`,
+        expectedYear: expected,
+      });
+    }
   }
 
   /**
@@ -420,7 +539,7 @@ export class SeasonsService {
     orgId: string,
     year: number,
     executor: Executor = this.db,
-  ): Promise<{ id: string; baleCount: number; netWeightKg: number }[]> {
+  ): Promise<{ id: string; baleCount: number; netWeightKg: number; rawBaleBalance: number }[]> {
     const upTo: DateWindow = { dateTo: `${year}-12-31` };
     const opts = {
       depotIdExpr: sql`d.id`,
@@ -431,15 +550,27 @@ export class SeasonsService {
     const rows = (await executor.execute(sql`
       SELECT d.id,
              ${depotStockBales(opts)}     AS "baleCount",
-             ${depotStockNetWeight(opts)} AS "netWeightKg"
+             ${depotStockNetWeight(opts)} AS "netWeightKg",
+             -- The UNCLAMPED balance: what carries forward is clamped at 0
+             -- (season_opening_balances CHECKs bale_count >= 0), so a negative
+             -- one would otherwise disappear without a trace. Surfaced by the
+             -- pre-flight as a warning.
+             (${depotInboundBales(opts)} - ${depotOutboundBales(opts)})::int AS "rawBaleBalance"
         FROM delivery_destinations d
        WHERE d.deleted_at IS NULL AND d.organization_id = ${orgId}::uuid
-    `)) as unknown as { id: string; baleCount: number; netWeightKg: string }[];
+       LIMIT 5000
+    `)) as unknown as {
+      id: string;
+      baleCount: number;
+      netWeightKg: string;
+      rawBaleBalance: number;
+    }[];
 
     return rows.map((r) => ({
       id: r.id,
       baleCount: Number(r.baleCount ?? 0),
       netWeightKg: Number(r.netWeightKg ?? 0),
+      rawBaleBalance: Number(r.rawBaleBalance ?? 0),
     }));
   }
 
@@ -473,6 +604,7 @@ export class SeasonsService {
             `Sezonul ${year} are ${preflight.openTrips} curse nefinalizate. ` +
             `Finalizează-le sau anulează-le înainte de închidere.`,
           openTrips: preflight.openTrips,
+          openTripsByStatus: preflight.openTripsByStatus,
         });
       }
 

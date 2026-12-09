@@ -7,11 +7,19 @@ import { CmrProcessor } from './cmr/cmr.processor';
 import { ComandaService } from './comanda/comanda.service';
 import { ComandaProcessor } from './comanda/comanda.processor';
 import { UploadsModule } from '../uploads/uploads.module';
+import { GeneratedPdfStore } from './generated-pdf-store';
 
 @Module({
   imports: [UploadsModule],
   controllers: [DocumentsController, CmrController],
-  providers: [DocumentsService, CmrService, CmrProcessor, ComandaService, ComandaProcessor],
+  providers: [
+    DocumentsService,
+    GeneratedPdfStore,
+    CmrService,
+    CmrProcessor,
+    ComandaService,
+    ComandaProcessor,
+  ],
   exports: [DocumentsService, CmrService, ComandaService],
 })
 export class DocumentsModule {}

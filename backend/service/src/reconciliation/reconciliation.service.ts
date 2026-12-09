@@ -1,9 +1,27 @@
 import { Injectable } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { DrizzleProvider } from '../database/drizzle.provider';
-import { dateWindowClause, seasonWindow, tsWindowClause } from '../common/season-range';
+import { seasonWindow } from '../common/season-range';
+import {
+  parcelDeliveredBales,
+  parcelLoadedBales,
+  parcelProducedBales,
+} from '../common/bale-flow-sql';
+import { tripGpsDistanceKmExpr } from '../common/trip-distance-sql';
 import { reconcileBales, reconcileFuel } from '@strawboss/domain';
 import type { BaleReconciliationResult, FuelReconciliationResult } from '@strawboss/domain';
+
+/**
+ * Seed/demo machines (`supabase/seed.sql`: `c0000000-0000-0000-0000-00000000000N`)
+ * exist in the production organization and produced an hourly fuel "anomaly"
+ * flow line for a truck that has never driven (F147). They are not fleet.
+ */
+export const SEED_MACHINE_ID_PATTERN = 'c0000000-0000-0000-0000-0000000000%';
+
+/** ` AND <col> is not a seed machine` — `col` is a `uuid` column expression. */
+export function notSeedMachine(col: ReturnType<typeof sql>) {
+  return sql` AND ${col}::text NOT LIKE ${SEED_MACHINE_ID_PATTERN}`;
+}
 
 @Injectable()
 export class ReconciliationService {
@@ -11,6 +29,12 @@ export class ReconciliationService {
 
   /**
    * Reconcile bale counts for a parcel: produced vs loaded vs delivered.
+   *
+   * The three figures are the SAME definitions the reports and the dashboard use
+   * (common/bale-flow-sql.ts, F47): loaded = `bale_loads.parcel_id` (the source
+   * of truth of the operational gate), delivered = the sound count
+   * (`COALESCE(delivered_bale_count, bale_count)`) at the delivery instant.
+   * Reconciliation always read them this way; it is the screens that moved.
    *
    * @param seasonYear scope the three sums to one season. Omitted means all
    *   time. This runs hourly over every active parcel and raises an alert when
@@ -22,51 +46,21 @@ export class ReconciliationService {
     seasonYear?: number,
   ): Promise<BaleReconciliationResult> {
     const window = seasonYear === undefined ? undefined : seasonWindow(seasonYear);
-    const producedWin = dateWindowClause(sql`production_date`, window);
-    const loadedWin = tsWindowClause(sql`loaded_at`, window);
-    const deliveredWin = tsWindowClause(
-      sql`COALESCE(delivered_at, completed_at, created_at)`,
-      window,
-    );
+    const parcel = sql`${parcelId}::uuid`;
 
-    // Count bales produced (from bale_productions table)
-    const producedResult = await this.drizzleProvider.db.execute(
-      sql`SELECT COALESCE(SUM(bale_count), 0)::int AS total
-          FROM bale_productions
-          WHERE parcel_id = ${parcelId} AND deleted_at IS NULL${producedWin}`,
-    );
-    const producedRows = producedResult as unknown as { total: number }[];
-    const produced = producedRows[0]?.total ?? 0;
+    const rows = (await this.drizzleProvider.db.execute(
+      sql`SELECT
+            ${parcelProducedBales(parcel, window)}  AS produced,
+            ${parcelLoadedBales(parcel, window)}    AS loaded,
+            ${parcelDeliveredBales(parcel, window)} AS delivered`,
+    )) as unknown as { produced: number; loaded: number; delivered: number }[];
 
-    // Count bales loaded directly off bale_loads.parcel_id — the SAME source of
-    // truth as computeRemainingBalesOnParcel() / registerLoad()'s availability
-    // check. Joining through trips.source_parcel_id undercounts loads whose trip
-    // has a NULL/different source_parcel_id, diverging from the operational gate.
-    const loadedResult = await this.drizzleProvider.db.execute(
-      sql`SELECT COALESCE(SUM(bale_count), 0)::int AS total
-          FROM bale_loads
-          WHERE parcel_id = ${parcelId} AND deleted_at IS NULL${loadedWin}`,
-    );
-    const loadedRows = loadedResult as unknown as { total: number }[];
-    const loaded = loadedRows[0]?.total ?? 0;
-
-    // Count bales delivered (from completed trips sourced from this parcel).
-    // delivered_bale_count (driver/non-depot path) is bale_count net of
-    // deteriorated_bales_count; it's NULL for depot-confirmed trips (which
-    // already overwrite bale_count with the operator-confirmed count, see
-    // 00053) and for trips predating the column, so COALESCE falls back to
-    // bale_count for those — matching prior behavior exactly.
-    const deliveredResult = await this.drizzleProvider.db.execute(
-      sql`SELECT COALESCE(SUM(COALESCE(delivered_bale_count, bale_count)), 0)::int AS total
-          FROM trips
-          WHERE source_parcel_id = ${parcelId}
-            AND status IN ('delivered', 'completed')
-            AND deleted_at IS NULL${deliveredWin}`,
-    );
-    const deliveredRows = deliveredResult as unknown as { total: number }[];
-    const delivered = deliveredRows[0]?.total ?? 0;
-
-    return reconcileBales({ parcelId, produced, loaded, delivered });
+    return reconcileBales({
+      parcelId,
+      produced: Number(rows[0]?.produced ?? 0),
+      loaded: Number(rows[0]?.loaded ?? 0),
+      delivered: Number(rows[0]?.delivered ?? 0),
+    });
   }
 
   /**
@@ -134,45 +128,33 @@ export class ReconciliationService {
   /**
    * Recompute gps_distance_km for trips that arrived recently, so the route
    * length picks up GPS pings that synced late from the driver's phone after
-   * the arrive transition. Mirrors the pairwise ST_DistanceSphere computation
-   * done inline in TripsService.arrive().
+   * the arrive transition. Uses the SAME expression as TripsService.arrive()
+   * (common/trip-distance-sql.ts: same noise caps, same check-in fix rule — F49).
+   *
+   * A row is only written when the recomputed value actually DIFFERS from what
+   * is stored. The hourly run used to rewrite (and `updated_at`-bump) every trip
+   * that had arrived in the last 2 hours whether or not a single new ping had
+   * arrived, and each bump gave the row a new `sync_version`, re-sending it to
+   * every phone on the next pull — pure churn.
    *
    * Returns the number of trips updated.
    */
   async recomputeRecentTripDistances(): Promise<number> {
     const result = await this.drizzleProvider.db.execute(
       sql`UPDATE trips AS t SET
-        gps_distance_km = (
-          SELECT ROUND((COALESCE(SUM(
-            -- Same GPS noise filter as TripsService.arrive() / reports.service.ts:
-            -- drop legs > 5 km or implying > 130 km/h (36 m/s).
-            CASE
-              WHEN leg_m IS NULL OR dt_s IS NULL OR dt_s = 0 THEN 0
-              WHEN leg_m > 5000 THEN 0
-              WHEN (leg_m / dt_s) > 36 THEN 0
-              ELSE leg_m
-            END
-          ), 0) / 1000.0)::numeric, 2)
+            gps_distance_km = c.km,
+            updated_at = NOW()
           FROM (
-            SELECT
-              ST_DistanceSphere(LAG(geom) OVER w, geom) AS leg_m,
-              EXTRACT(EPOCH FROM (recorded_at - LAG(recorded_at) OVER w)) AS dt_s
-            FROM (
-              SELECT recorded_at,
-                     ST_SetSRID(ST_MakePoint(lon, lat), 4326) AS geom
-              FROM machine_location_events
-              WHERE machine_id = t.truck_id
-                AND recorded_at >= t.departure_at
-                AND recorded_at <= COALESCE(t.arrival_at, NOW())
-            ) pts
-            WINDOW w AS (ORDER BY recorded_at)
-          ) pairwise
-        ),
-        updated_at = NOW()
-      WHERE t.arrival_at >= NOW() - INTERVAL '2 hours'
-        AND t.departure_at IS NOT NULL
-        AND t.truck_id IS NOT NULL
-        AND t.deleted_at IS NULL`,
+            SELECT t.id, ${tripGpsDistanceKmExpr({ endAt: 'arrival' })} AS km
+              FROM trips t
+             WHERE t.arrival_at >= NOW() - INTERVAL '2 hours'
+               AND t.departure_at IS NOT NULL
+               AND t.truck_id IS NOT NULL
+               AND t.deleted_at IS NULL
+          ) c
+          WHERE t.id = c.id
+            AND t.gps_distance_km IS DISTINCT FROM c.km
+          RETURNING t.id`,
     );
     return (result as unknown as unknown[]).length;
   }

@@ -5,6 +5,7 @@ import { isoDateSchema } from '../helpers/iso-date.js';
 import { timestampsSchema } from '../helpers/common.js';
 import { softDeleteSchema } from '../helpers/common.js';
 import { fuelTypeSchema } from './machine.schema.js';
+import { MAX_FUEL_LITERS_PER_LOG } from '../helpers/quantity-caps.js';
 
 export const fuelLogSchema = z
   .object({
@@ -33,7 +34,8 @@ export const createFuelLogSchema = z.object({
   parcelId: uuidSchema.nullable().optional(),
   loggedAt: isoDateSchema,
   fuelType: fuelTypeSchema,
-  quantityLiters: z.number().positive(),
+  // Capped (N04): a 132 313 L typo was 93 % of all litres ever logged.
+  quantityLiters: z.number().positive().max(MAX_FUEL_LITERS_PER_LOG),
   unitPrice: z.number().nonnegative().nullable().optional(),
   totalCost: z.number().nonnegative().nullable().optional(),
   hourmeterHrs: z.number().nonnegative().nullable().optional(),
