@@ -2,6 +2,7 @@ import { Injectable, BadRequestException, ForbiddenException, Logger } from '@ne
 import { sql } from 'drizzle-orm';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { todayInRomania } from '../common/date';
+import { clampInt } from '../common/clamp';
 import type {
   SyncMutation,
   SyncResult,
@@ -247,6 +248,45 @@ const OWNER_COLUMNS: Record<string, string[]> = {
 
 /** Roles that may write/mutate any org member's rows (dispatch/ops staff). */
 const ELEVATED_SYNC_ROLES = new Set(['admin', 'dispatcher', 'depot_manager']);
+
+/**
+ * F13: roles that work in the field. On the GENERIC push path they may only
+ * INSERT into the tables below. Everything else a phone does has a dedicated,
+ * validated REST endpoint (trip transitions, register-load, parcel/depot
+ * creation, ...): the generic path writes columns straight into the row with no
+ * state-machine check, so letting a driver `update` trips there meant writing
+ * weights, bale counts and timestamps behind the machine's back — and `machines`
+ * / `parcels` / `task_assignments` / `bale_loads` were fully writable and
+ * deletable org-wide because they have no owner column to check. Dispatch staff
+ * (admin, dispatcher) and super_admin are unaffected.
+ */
+const FIELD_SYNC_ROLES = new Set(['driver', 'loader_operator', 'baler_operator', 'depot_manager']);
+const FIELD_ROLE_INSERT_TABLES = new Set(['bale_productions', 'fuel_logs', 'consumable_logs']);
+
+/** Stable prefix for a mutation refused by the role allowlist above. */
+export const SYNC_FORBIDDEN_CODE = 'SYNC_FORBIDDEN_FOR_ROLE';
+
+/**
+ * Mutations accepted per push. The phone sends at most 100 (`dequeue(100)`); the
+ * body schema had no `.max()`, so one request could queue unbounded sequential
+ * work (each mutation is several round trips) on a replica with 8 connections.
+ */
+const MAX_PUSH_MUTATIONS = 100;
+
+/**
+ * Pull safety window (F137/F142): re-send rows whose `sync_version` is up to this
+ * many versions BELOW the device's cursor.
+ *
+ * `sync_version` comes from one global sequence stamped in a BEFORE trigger, but
+ * rows become visible in COMMIT order, so a lower-versioned row can commit after
+ * a higher-versioned one the phone already pulled — and a pure `> cursor` delta
+ * then skips it forever (a bale load that never reaches its loader's phone). The
+ * trips/task_assignments/parcels arms solve that with force-includes; the tables
+ * that have no such arm (bale_*, fuel/consumable logs, machines) get this window
+ * instead. Re-delivered rows are harmless: the phone upserts by id and its cursor
+ * only ever moves forward (MAX). 0 disables. Tunable without a redeploy.
+ */
+const SYNC_SKEW_WINDOW = clampInt(Number(process.env.STRAWBOSS_SYNC_SKEW_WINDOW), 200, 5000, 0);
 
 /**
  * Foreign-key columns whose value must belong to the caller's organization.
@@ -542,6 +582,31 @@ export class SyncService {
   }
 
   /**
+   * Same rule as `assertOwnership`, for a row the caller already holds in memory
+   * (an INSERT that hit an existing id). Pure — no query, so it is safe to call
+   * inside the apply transaction.
+   */
+  private assertRowOwnedBy(
+    table: string,
+    row: Record<string, unknown>,
+    callerId: string,
+    callerRole: string | undefined,
+  ): void {
+    const ownerColumns = OWNER_COLUMNS[table];
+    if (!ownerColumns || ownerColumns.length === 0) return;
+    if (this.isElevatedSyncRole(callerRole)) return;
+    const ownerValues = ownerColumns
+      .map((c) => row[c])
+      .filter((v): v is string => v !== null && v !== undefined);
+    if (ownerValues.length === 0) return;
+    if (!ownerValues.includes(callerId)) {
+      throw new BadRequestException(
+        `Record ${String(row.id)} in table '${table}' is not owned by the caller`,
+      );
+    }
+  }
+
+  /**
    * For INSERT: reject a payload that attributes a row's owner column to a
    * user other than the caller, unless the caller holds an elevated role.
    */
@@ -588,6 +653,12 @@ export class SyncService {
       throw new ForbiddenException('Missing organization context');
     }
 
+    if (mutations.length > MAX_PUSH_MUTATIONS) {
+      throw new BadRequestException(
+        `Too many mutations in one push (max ${MAX_PUSH_MUTATIONS}, got ${mutations.length})`,
+      );
+    }
+
     const results: SyncResult[] = [];
 
     for (const mutation of mutations) {
@@ -620,6 +691,24 @@ export class SyncService {
   ): Promise<SyncResult> {
     if (!SYNCABLE_TABLES.has(mutation.table)) {
       throw new BadRequestException(`Table '${mutation.table}' is not syncable`);
+    }
+
+    // F13: field roles get insert-only access to three tables (see
+    // FIELD_SYNC_ROLES). Returned, not thrown, so the refusal keeps its exact
+    // text, stays out of the warn log, and the batch order is preserved.
+    if (
+      callerRole &&
+      FIELD_SYNC_ROLES.has(callerRole) &&
+      !(mutation.action === 'insert' && FIELD_ROLE_INSERT_TABLES.has(mutation.table))
+    ) {
+      return {
+        table: mutation.table,
+        recordId: mutation.recordId,
+        status: 'failed',
+        serverVersion: 0,
+        data: null,
+        error: `${SYNC_FORBIDDEN_CODE}: ${mutation.action} on ${mutation.table}`,
+      };
     }
 
     // The server schema uses `uuid` primary keys; reject early with a clear
@@ -726,14 +815,18 @@ export class SyncService {
       };
     }
 
-    // 2. Apply the mutation
-    let resultData: Record<string, unknown> | null = null;
-    let serverVersion = 0;
+    // 2. Validate — read-only, and deliberately BEFORE the transaction below.
+    // These helpers use the shared pool; holding a pooled connection inside an
+    // open transaction while asking for a second one is how an 8-connection pool
+    // deadlocks itself under a handful of concurrent pushes.
+    const orgGuard = orgId !== null ? sql` AND organization_id = ${orgId}::uuid` : sql``;
+    let insertData: Record<string, unknown> = {};
+    const setClauses: ReturnType<typeof sql>[] = [sql`updated_at = NOW()`];
 
     if (mutation.action === 'insert') {
       // Build validated data first (column allowlist check).
       // sync_version is assigned by the set_sync_version() DB trigger.
-      const insertData: Record<string, unknown> = { ...mutation.data };
+      insertData = { ...mutation.data };
       delete insertData.sync_version;
       for (const col of Object.keys(insertData)) {
         validateColumnName(mutation.table, col);
@@ -756,44 +849,6 @@ export class SyncService {
       if (orgId !== null && SYNCABLE_TABLES.has(mutation.table)) {
         insertData.organization_id = orgId;
       }
-
-      const finalColumns = Object.keys(insertData);
-      const values = Object.values(insertData);
-
-      const colsSql = sql.raw(finalColumns.map((c) => `"${c}"`).join(', '));
-      const placeholders = values.map((v) =>
-        typeof v === 'object' && v !== null ? sql`${JSON.stringify(v)}::jsonb` : sql`${v}`,
-      );
-      const valsSql = sql.join(placeholders, sql`, `);
-
-      const insertResult = await this.drizzleProvider.db.execute(
-        sql`INSERT INTO ${sql.raw(`"${mutation.table}"`)} (${colsSql})
-            VALUES (${valsSql})
-            RETURNING *`,
-      );
-      const rows = insertResult as unknown as Record<string, unknown>[];
-      resultData = rows[0] ?? null;
-      serverVersion = Number(resultData?.sync_version ?? 0);
-
-      // Side-effect: when a bale_load lands via sync, keep the parent trip's
-      // bale_count aggregate in sync with the loads (mirrors the behaviour of
-      // BaleLoadsService.create when posted via the REST endpoint).
-      if (mutation.table === 'bale_loads') {
-        const tripId = resultData?.trip_id as string | null | undefined;
-        if (tripId) {
-          const tripOrgFilter = orgId !== null ? sql`AND organization_id = ${orgId}::uuid` : sql``;
-          await this.drizzleProvider.db.execute(
-            sql`UPDATE trips SET
-                  bale_count = (
-                    SELECT COALESCE(SUM(bale_count), 0)::int
-                    FROM bale_loads
-                    WHERE trip_id = ${tripId} AND deleted_at IS NULL
-                  ),
-                  updated_at = NOW()
-                WHERE id = ${tripId} ${tripOrgFilter}`,
-          );
-        }
-      }
     } else if (mutation.action === 'update') {
       // Ownership guard: only the owning operator (or an elevated role) may
       // update this record — prevents e.g. driver A editing driver B's trip.
@@ -803,7 +858,6 @@ export class SyncService {
       if (orgId !== null) {
         await this.validateForeignKeyOrgs(mutation.table, mutation.data, orgId);
       }
-      const setClauses: ReturnType<typeof sql>[] = [sql`updated_at = NOW()`];
       for (const [key, value] of Object.entries(mutation.data)) {
         if (key !== 'id' && key !== 'sync_version' && key !== 'updated_at') {
           validateColumnName(mutation.table, key);
@@ -814,67 +868,157 @@ export class SyncService {
           }
         }
       }
-
-      const setClause = sql.join(setClauses, sql`, `);
-      // Org filter is folded into WHERE so the check is atomic with the write
-      // (no TOCTOU window between guard SELECT and UPDATE).
-      const orgGuard = orgId !== null ? sql` AND organization_id = ${orgId}::uuid` : sql``;
-      const updateResult = await this.drizzleProvider.db.execute(
-        sql`UPDATE ${sql.raw(`"${mutation.table}"`)}
-            SET ${setClause}
-            WHERE id = ${mutation.recordId}${orgGuard}
-            RETURNING *`,
-      );
-      const rows = updateResult as unknown as Record<string, unknown>[];
-      if (rows.length === 0 && orgId !== null) {
-        throw new BadRequestException(
-          `Record ${mutation.recordId} does not belong to caller's organization`,
-        );
-      }
-      resultData = rows[0] ?? null;
-      serverVersion = Number(resultData?.sync_version ?? 0);
     } else if (mutation.action === 'delete') {
       // Ownership guard: only the owning operator (or an elevated role) may
       // soft-delete this record.
       await this.assertOwnership(mutation.table, mutation.recordId, orgId, callerId, callerRole);
-
-      // sync_version is bumped by the set_sync_version() DB trigger.
-      const orgGuard = orgId !== null ? sql` AND organization_id = ${orgId}::uuid` : sql``;
-      const deleteResult = await this.drizzleProvider.db.execute(
-        sql`UPDATE ${sql.raw(`"${mutation.table}"`)}
-            SET deleted_at = NOW(), updated_at = NOW()
-            WHERE id = ${mutation.recordId}${orgGuard}
-            RETURNING sync_version`,
-      );
-      const deleteRows = deleteResult as unknown as Record<string, unknown>[];
-      if (deleteRows.length === 0 && orgId !== null) {
-        throw new BadRequestException(
-          `Record ${mutation.recordId} does not belong to caller's organization`,
-        );
-      }
-      serverVersion = Number(deleteRows[0]?.sync_version ?? 0);
     }
 
-    // 3. Record in idempotency table so future retries are fast no-ops.
-    // organization_id is stored so the lookup above can be org-scoped.
-    await this.drizzleProvider.db.execute(
-      sql`INSERT INTO sync_idempotency (
-        client_id, table_name, record_id, client_version,
-        server_version, result_data, organization_id
-      ) VALUES (
-        ${mutation.clientId}, ${mutation.table}, ${mutation.recordId},
-        ${mutation.clientVersion}, ${serverVersion},
-        ${resultData ? JSON.stringify(resultData) : null}::jsonb,
-        ${orgId !== null ? sql`${orgId}::uuid` : sql`NULL`}
-      )`,
+    // 3. Apply + record idempotency in ONE transaction (F136/F141).
+    //
+    // They used to be three independent statements (the write, the trip's
+    // bale_count recompute, the idempotency INSERT). A crash or a lost
+    // connection between them left a row applied with NO idempotency record: the
+    // phone's retry re-INSERTed the same id, hit the primary key, and got a
+    // permanent "duplicate key" failure for work that had in fact succeeded. Now
+    // the three commit together, and an INSERT of an id that already exists is a
+    // no-op that reports `skipped` instead of an error.
+    const outcome = await this.drizzleProvider.db.transaction(
+      async (
+        tx,
+      ): Promise<{
+        resultData: Record<string, unknown> | null;
+        serverVersion: number;
+        status: 'applied' | 'skipped';
+      }> => {
+        let resultData: Record<string, unknown> | null = null;
+        let serverVersion = 0;
+        let status: 'applied' | 'skipped' = 'applied';
+
+        if (mutation.action === 'insert') {
+          const finalColumns = Object.keys(insertData);
+          const values = Object.values(insertData);
+
+          const colsSql = sql.raw(finalColumns.map((c) => `"${c}"`).join(', '));
+          const placeholders = values.map((v) =>
+            typeof v === 'object' && v !== null ? sql`${JSON.stringify(v)}::jsonb` : sql`${v}`,
+          );
+          const valsSql = sql.join(placeholders, sql`, `);
+
+          const insertResult = await tx.execute(
+            sql`INSERT INTO ${sql.raw(`"${mutation.table}"`)} (${colsSql})
+                VALUES (${valsSql})
+                ON CONFLICT (id) DO NOTHING
+                RETURNING *`,
+          );
+          const rows = insertResult as unknown as Record<string, unknown>[];
+          if (rows.length > 0) {
+            resultData = rows[0];
+          } else {
+            // The id already exists: a previous attempt applied it but its
+            // idempotency record never landed, or two replicas raced on the
+            // same row. Success IF it is the caller's own row in the caller's
+            // org — never reveal or adopt someone else's.
+            const existingRow = (await tx.execute(
+              sql`SELECT * FROM ${sql.raw(`"${mutation.table}"`)}
+                  WHERE id = ${mutation.recordId}${orgGuard}
+                  LIMIT 1`,
+            )) as unknown as Record<string, unknown>[];
+            if (existingRow.length === 0) {
+              throw new BadRequestException(
+                `Record ${mutation.recordId} already exists outside caller's organization`,
+              );
+            }
+            this.assertRowOwnedBy(mutation.table, existingRow[0], callerId, callerRole);
+            resultData = existingRow[0];
+            status = 'skipped';
+          }
+          serverVersion = Number(resultData?.sync_version ?? 0);
+
+          // Side-effect: when a bale_load lands via sync, keep the parent trip's
+          // bale_count aggregate in sync with the loads (mirrors the behaviour of
+          // BaleLoadsService.create when posted via the REST endpoint). Also run
+          // for a duplicate: it heals a trip whose recompute was lost with the
+          // old non-transactional flow.
+          if (mutation.table === 'bale_loads') {
+            const tripId = resultData?.trip_id as string | null | undefined;
+            if (tripId) {
+              const tripOrgFilter =
+                orgId !== null ? sql`AND organization_id = ${orgId}::uuid` : sql``;
+              await tx.execute(
+                sql`UPDATE trips SET
+                      bale_count = (
+                        SELECT COALESCE(SUM(bale_count), 0)::int
+                        FROM bale_loads
+                        WHERE trip_id = ${tripId} AND deleted_at IS NULL
+                      ),
+                      updated_at = NOW()
+                    WHERE id = ${tripId} ${tripOrgFilter}`,
+              );
+            }
+          }
+        } else if (mutation.action === 'update') {
+          const setClause = sql.join(setClauses, sql`, `);
+          // Org filter is folded into WHERE so the check is atomic with the write
+          // (no TOCTOU window between guard SELECT and UPDATE).
+          const updateResult = await tx.execute(
+            sql`UPDATE ${sql.raw(`"${mutation.table}"`)}
+                SET ${setClause}
+                WHERE id = ${mutation.recordId}${orgGuard}
+                RETURNING *`,
+          );
+          const rows = updateResult as unknown as Record<string, unknown>[];
+          if (rows.length === 0 && orgId !== null) {
+            throw new BadRequestException(
+              `Record ${mutation.recordId} does not belong to caller's organization`,
+            );
+          }
+          resultData = rows[0] ?? null;
+          serverVersion = Number(resultData?.sync_version ?? 0);
+        } else if (mutation.action === 'delete') {
+          // sync_version is bumped by the set_sync_version() DB trigger.
+          const deleteResult = await tx.execute(
+            sql`UPDATE ${sql.raw(`"${mutation.table}"`)}
+                SET deleted_at = NOW(), updated_at = NOW()
+                WHERE id = ${mutation.recordId}${orgGuard}
+                RETURNING sync_version`,
+          );
+          const deleteRows = deleteResult as unknown as Record<string, unknown>[];
+          if (deleteRows.length === 0 && orgId !== null) {
+            throw new BadRequestException(
+              `Record ${mutation.recordId} does not belong to caller's organization`,
+            );
+          }
+          serverVersion = Number(deleteRows[0]?.sync_version ?? 0);
+        }
+
+        // Record in the idempotency table so future retries are fast no-ops.
+        // organization_id is stored so the lookup above can be org-scoped.
+        // ON CONFLICT: two replicas may have raced the same (client, table,
+        // record, version); the loser must not turn a success into an error.
+        await tx.execute(
+          sql`INSERT INTO sync_idempotency (
+            client_id, table_name, record_id, client_version,
+            server_version, result_data, organization_id
+          ) VALUES (
+            ${mutation.clientId}, ${mutation.table}, ${mutation.recordId},
+            ${mutation.clientVersion}, ${serverVersion},
+            ${resultData ? JSON.stringify(resultData) : null}::jsonb,
+            ${orgId !== null ? sql`${orgId}::uuid` : sql`NULL`}
+          )
+          ON CONFLICT DO NOTHING`,
+        );
+
+        return { resultData, serverVersion, status };
+      },
     );
 
     return {
       table: mutation.table,
       recordId: mutation.recordId,
-      status: 'applied',
-      serverVersion,
-      data: resultData,
+      status: outcome.status,
+      serverVersion: outcome.serverVersion,
+      data: outcome.resultData,
     };
   }
 
@@ -1015,8 +1159,17 @@ export class SyncService {
       // The trips arm above fixes that production incident directly and must
       // stay exactly as-is — do not add ownership/org narrowing to it.
       let versionFilter: ReturnType<typeof sql>;
+      // Cursor minus the skew window (never below 0) — see SYNC_SKEW_WINDOW.
+      const skewedSince = Math.max(0, sinceVersion - SYNC_SKEW_WINDOW);
       if (table === 'trips') {
-        versionFilter = sql`(sync_version > ${sinceVersion} OR status NOT IN ('completed', 'cancelled'))`;
+        // F38: the force-include arm is for LIVE work. A soft-deleted trip that
+        // still carries a non-terminal status (a deleted `planned` plan — every
+        // un-planned aux transport, every deleted own-fleet plan) matched
+        // `status NOT IN (...)` forever, so its tombstone was re-sent on every
+        // pull to every driver/loader, for ever. Its tombstone still reaches the
+        // phone exactly once through the version arm (the delete bumps
+        // sync_version), and the skew window covers an out-of-order commit.
+        versionFilter = sql`(sync_version > ${skewedSince} OR (status NOT IN ('completed', 'cancelled') AND deleted_at IS NULL))`;
       } else if (table === 'task_assignments') {
         // Legacy arm: force-include every one of *today's* org assignments on
         // every pull, regardless of who they belong to. That is 12-40 KB of
@@ -1075,7 +1228,7 @@ export class SyncService {
             WHERE t.status NOT IN ('completed', 'cancelled') AND t.source_parcel_id IS NOT NULL AND t.deleted_at IS NULL${tripOrgFilter}
           ))`;
       } else {
-        versionFilter = sql`sync_version > ${sinceVersion}`;
+        versionFilter = sql`sync_version > ${skewedSince}`;
       }
       const result = await this.drizzleProvider.db.execute(
         sql`SELECT ${colsSql}${extraSelect} FROM ${sql.raw(`"${table}"`)}
