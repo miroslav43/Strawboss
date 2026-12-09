@@ -1082,8 +1082,10 @@ export class TripRequestsService {
       mimetype: input.mimetype,
       stream: input.stream,
     });
-    await this.documents.softDeleteByTripRequest(orgId, requestId, 'delivery_note');
-    await this.documents.create(orgId, {
+    // F153: retire the previous aviz and file the new one in ONE transaction,
+    // serialized per request (advisory lock) — two concurrent uploads used to be able
+    // to leave two active avize, and a failure between the statements left none.
+    await this.documents.replaceForTripRequest(orgId, requestId, 'delivery_note', {
       tripId: req.tripId ?? null,
       tripRequestId: requestId,
       documentType: 'delivery_note',
