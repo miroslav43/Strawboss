@@ -39,6 +39,8 @@ export const ro: CatalogShape<typeof en> = {
     seasonClosed: 'Sezonul {year} este închis. Înregistrarea nu mai poate fi salvată.',
     accountNotFound: 'Cont inexistent sau șters',
     accountInactive: 'Cont inactiv',
+    roleChanged: 'Rolul contului s-a schimbat. Autentifică-te din nou.',
+    noOrganization: 'Contul nu este asociat unei organizații',
     authUnavailable: 'Autentificare temporar indisponibilă. Încearcă din nou în câteva secunde.',
     stageNotEditable:
       'Această cursă a început deja sau este finalizată și nu mai poate fi modificată.',

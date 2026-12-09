@@ -43,6 +43,12 @@ export const en = {
     accountNotFound: 'Account does not exist or was deleted',
     /** auth.guard.ts — the JWT verifies but the account was deactivated. */
     accountInactive: 'Account inactive',
+    /** auth.guard.ts — the role in the token no longer matches the account's role
+     *  in the database (code ROLE_CHANGED, 401): signing in again fixes it. */
+    roleChanged: "The account's role has changed. Sign in again.",
+    /** auth.guard.ts — a non-super_admin account with no organization
+     *  (code NO_ORGANIZATION, 403). */
+    noOrganization: 'The account is not linked to an organization',
     /** auth.guard.ts — Supabase's signing keys (JWKS) could not be fetched in
      *  time, so the token could not be checked either way. Sent with a 503,
      *  never a 401, so clients don't refresh/log out for a server-side fault. */

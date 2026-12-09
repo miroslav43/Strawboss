@@ -597,7 +597,10 @@ export class AuthGuard implements CanActivate {
         throw new UnauthorizedException({
           error: 'Unauthorized',
           code: 'ROLE_CHANGED',
+          // Romanian safety net; `i18nKey` renders in the caller's locale (same
+          // locale caveat as the two rejections above).
           message: 'Rolul contului s-a schimbat. Autentifică-te din nou.',
+          i18nKey: 'errors.roleChanged',
         });
       }
       // Every role except super_admin works inside exactly one organization. A
@@ -610,6 +613,7 @@ export class AuthGuard implements CanActivate {
           error: 'Forbidden',
           code: 'NO_ORGANIZATION',
           message: 'Contul nu este asociat unei organizații',
+          i18nKey: 'errors.noOrganization',
         });
       }
 

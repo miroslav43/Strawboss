@@ -35,6 +35,8 @@ export const hu: CatalogShape<typeof en> = {
     seasonClosed: 'A(z) {year}. szezon le van zárva. A bejegyzés már nem menthető.',
     accountNotFound: 'A fiók nem létezik vagy törölve lett',
     accountInactive: 'A fiók inaktív',
+    roleChanged: 'A fiók szerepköre megváltozott. Jelentkezz be újra.',
+    noOrganization: 'A fiók nincs szervezethez rendelve',
     authUnavailable:
       'A bejelentkezés átmenetileg nem elérhető. Próbáld újra néhány másodperc múlva.',
     stageNotEditable: 'Ez a fuvar már elindult vagy lezárult, ezért többé nem módosítható.',
