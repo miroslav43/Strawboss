@@ -116,7 +116,34 @@ export const RATE_RULES: readonly RateRule[] = [
     limit: 120,
     windowSec: QUARTER_HOUR,
   },
+  // The other PIN-carrying portal routes: the saved Contacts / Trucks / Drivers
+  // CRUD of beneficiary-records.controller.ts (`.../list`, create, PATCH `/:id`,
+  // `/:id/delete`). Every one re-checks the daily PIN, so without a per-portal
+  // budget they would be a PIN oracle that only the global `public-ip` rule caps.
+  // Like `requests`, this is a flood guard sized for normal use (a session opens
+  // with three `/list` calls and then creates/edits a handful of records); wrong
+  // PINs on these routes are counted and locked out by PinThrottleService
+  // (BeneficiaryPinVerifier), which is the actual guessing limit. Own counter, so
+  // editing saved records never eats the budget for submitting transports.
+  {
+    name: 'public-records',
+    method: '*',
+    pattern:
+      /^\/api\/v1\/public\/portal\/([^/]+)\/beneficiary\/([^/]+)\/(?:contacts|trucks|drivers)(?:\/[^/]+){0,2}$/,
+    key: (ip, m) => `${ip}:${slugPart(m[1])}:${slugPart(m[2])}`,
+    limit: 120,
+    windowSec: QUARTER_HOUR,
+  },
 ];
+
+/**
+ * Fastify answers HEAD for every GET route with the GET handler (body dropped),
+ * so for throttling purposes a HEAD IS a GET: otherwise every GET-only budget
+ * (CMR link lookup, beneficiary info) could be walked with HEAD requests.
+ */
+function effectiveMethod(method: string): string {
+  return method === 'HEAD' ? 'GET' : method;
+}
 
 /** The rules whose method and path match this request, in table order. */
 export function matchRules(
@@ -127,8 +154,10 @@ export function matchRules(
   match: RegExpMatchArray;
 }> {
   const out: Array<{ rule: RateRule; match: RegExpMatchArray }> = [];
+  const m = effectiveMethod(method);
   for (const rule of RATE_RULES) {
-    if (rule.method !== '*' && rule.method !== method) continue;
+    // `*` rules apply to every method that reaches the hook (all but OPTIONS).
+    if (rule.method !== '*' && rule.method !== m) continue;
     const match = canonicalPath.match(rule.pattern);
     if (match) out.push({ rule, match });
   }
