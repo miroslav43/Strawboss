@@ -35,3 +35,8 @@ strawboss-*firebase*.json
 Strawboss.zip
 test.txt
 tascuriv*.txt
+
+# nginx: secrete și copii locale din conf.d (bind-mount live) — nu intră în git (status check F73)
+nginx/conf.d/.htpasswd*
+nginx/conf.d/*.bak
+nginx/conf.d/*.disabled
