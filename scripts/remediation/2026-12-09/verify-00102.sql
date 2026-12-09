@@ -190,6 +190,19 @@ SELECT verificare, rezultat, detalii FROM (
     AND d.defaclnamespace = 'public'::regnamespace
     AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)
   UNION ALL
+  SELECT 13.5, 'A13b default global (postgres, funcții): rând prezent, fără PUBLIC',
+         CASE WHEN EXISTS (SELECT 1 FROM pg_default_acl d
+                           WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 0
+                             AND d.defaclobjtype = 'f'
+                             AND NOT EXISTS (SELECT 1 FROM aclexplode(d.defaclacl) a WHERE a.grantee = 0))
+              THEN 'OK' ELSE 'FAIL' END, NULL
+  UNION ALL
+  SELECT 13.6, 'A13c PUBLIC: niciun grant pe tabelele/secvențele noastre',
+         CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END, string_agg(DISTINCT rel, ', ')
+  FROM own_rel
+  CROSS JOIN LATERAL aclexplode((SELECT relacl FROM pg_class WHERE oid = own_rel.oid)) a
+  WHERE a.grantee = 0
+  UNION ALL
   SELECT 14, 'A14 trigger de gardă pe users: prezent, activ, SECURITY INVOKER',
          CASE WHEN count(*) = 1 THEN 'OK' ELSE 'FAIL' END, NULL
   FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
@@ -213,12 +226,13 @@ SELECT verificare, rezultat, detalii FROM (
                     AND qual LIKE '%user_org_id()%') = 2
               THEN 'OK' ELSE 'FAIL' END, NULL
   UNION ALL
-  SELECT 17, 'A17 machines / delivery_destinations: politicile non-admin scopate pe org',
+  SELECT 17, 'A17 machines / delivery_destinations / parcels: politicile non-admin scopate pe org',
          CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END, string_agg(policyname, ', ')
   FROM pg_policies
   WHERE schemaname = 'public'
     AND policyname IN ('driver_read_machines', 'loader_op_read_machines', 'baler_op_read_machines',
-                       'driver_read_delivery_dest')
+                       'driver_read_delivery_dest',
+                       'driver_read_parcels', 'loader_op_read_parcels', 'baler_op_read_parcels')
     AND qual NOT LIKE '%user_org_id()%'
   UNION ALL
   SELECT 18, 'A18 triggere de audit legacy (trg_*_audit) eliminate',

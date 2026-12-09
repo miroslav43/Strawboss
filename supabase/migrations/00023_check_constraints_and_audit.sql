@@ -29,8 +29,8 @@ END $$;
 -- users.pin / password_hash, trips.public_sign_token — into audit_logs (F12),
 -- and since this file is re-run by every `db:migrate` it re-armed the leak until
 -- 00102 ran again. Now a re-run is a no-op for the function.
---   * pin / password_hash / public_sign_token are stripped from old_values,
---     new_values and changed_fields;
+--   * the VALUES of pin / password_hash / public_sign_token are stripped from
+--     old_values / new_values; their NAMES stay in changed_fields (not secret);
 --   * an UPDATE touching only last_seen_at / updated_at / sync_version is not
 --     logged (presence pings, F58);
 --   * NULLIF on app.user_id so a reset custom GUC ('') cannot raise.
@@ -68,10 +68,9 @@ BEGIN
     END IF;
     INSERT INTO public.audit_logs (table_name, record_id, operation, old_values, new_values,
                                    changed_fields, user_id, created_at)
+    -- Values redacted, field names kept (changed_fields is not secret).
     VALUES (TG_TABLE_NAME, NEW.id, 'update', v_old - c_redact, v_new - c_redact,
-            ARRAY(SELECT u.f FROM unnest(v_changed) WITH ORDINALITY AS u(f, ord)
-                  WHERE u.f <> ALL (c_redact) ORDER BY u.ord),
-            v_user, NOW());
+            v_changed, v_user, NOW());
     RETURN NEW;
   ELSIF TG_OP = 'DELETE' THEN
     INSERT INTO public.audit_logs (table_name, record_id, operation, old_values, user_id, created_at)

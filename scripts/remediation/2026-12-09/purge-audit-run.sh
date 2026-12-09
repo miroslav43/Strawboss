@@ -8,14 +8,16 @@
 #   * împarte tabela în bucăți de N blocuri (-v start_block / -v stop_block);
 #   * după fiecare bucată rulează VACUUM (ANALYZE) public.audit_logs, ca spațiul
 #     eliberat de versiunile vechi să fie refolosit de bucata următoare;
-#   * se oprește singur dacă pg_database_size a crescut cu mai mult de limita
-#     dată (implicit +600 MB) față de începutul rulării — și NU pornește o bucată
-#     nouă dacă creșterea curentă + cea mai mare creștere observată pe o bucată
-#     ar depăși limita;
-#   * opțional se oprește și pe creșterea WAL (dacă rolul poate citi
-#     pg_ls_waldir(); altfel WAL-ul e doar „n/a");
-#   * ține progresul într-un fișier de stare => se reia cu --resume (aceeași
-#     limită de bloc final și aceeași bază de comparație pentru disc).
+#   * GARDA WAL (implicit ON, 1500 MB): WAL generat de la începutul sesiunii =
+#     pg_wal_lsn_diff(pg_current_wal_lsn(), <LSN de start>) — nu cere niciun rol
+#     special. Oprire când WAL-ul generat + cel mai mare WAL al unei bucăți ar
+#     depăși limita. La --resume baza WAL se ia de la zero (WAL-ul vechi a fost
+#     între timp reciclat/arhivat la checkpoint) — limita e „per ședință";
+#   * GARDA DISC: oprire dacă pg_database_size a crescut cu mai mult de limită
+#     (implicit +600 MB) față de începutul rulării — și nu pornește o bucată nouă
+#     dacă creșterea curentă + cea mai mare creștere a unei bucăți ar depăși-o.
+#     Baza de disc se PĂSTREAZĂ la --resume (creșterea heap-ului e permanentă);
+#   * ține progresul într-un fișier de stare => se reia cu --resume.
 #
 # IMPLICIT DRY-RUN: rulează scriptul SQL în modul citire (numărători, mărimi,
 # planul unui lot, verificarea RULE-urilor) și afișează planul pe bucăți.
@@ -31,14 +33,17 @@
 #   --sleep-ms N           pauză între loturi în SQL (implicit 500)
 #   --pause-sec N          pauză între bucăți, după VACUUM (implicit 30)
 #   --max-growth-mb N      oprire la creștere pg_database_size > N MB (implicit 600)
-#   --max-wal-growth-mb N  oprire la creștere WAL > N MB (implicit 0 = dezactivat)
+#   --max-wal-growth-mb N  oprire la WAL generat > N MB în ședință (implicit 1500;
+#                          0 = dezactivat)
 #   --start-block N        pornește de la blocul N (rulare nouă, bază nouă)
 #   --resume               continuă din fișierul de stare
 #   --env-file PATH        implicit <repo>/.env (citit fără să afișeze nimic)
 #   --state-file PATH      implicit ~/.local/state/strawboss/purge-audit-run.state
 #
-# DATABASE_URL: din mediu dacă e deja setat, altfel din .env (set -a; source),
-# cu ieșirea redirectată — valoarea nu e afișată niciodată.
+# PAROLA: DATABASE_URL (din mediu sau .env) e despărțit O SINGURĂ DATĂ în
+# PGPASSWORD + un URI fără parolă (_pg-env.sh) — `ps` / /proc/*/cmdline nu
+# arată niciodată parola; URL-ul nu e afișat niciodată.
+# NU rula în paralel cu 00102 / 00107 / delete-presence-noise-audit.sql.
 # Ctrl-C: lotul curent se anulează (RULE-ul rămâne — vezi antetul SQL), starea
 # e salvată din ultimul „resume with start_block=", apoi --resume.
 set -euo pipefail
@@ -56,7 +61,7 @@ BATCH_BLOCKS=2000
 SLEEP_MS=500
 PAUSE_SEC=30
 MAX_GROWTH_MB=600
-MAX_WAL_GROWTH_MB=0
+MAX_WAL_GROWTH_MB=1500
 ENV_FILE="$REPO_ROOT/.env"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/strawboss"
 STATE_FILE="$STATE_DIR/purge-audit-run.state"
@@ -66,6 +71,7 @@ info() { echo "purge-audit-run: $*"; }
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 is_uint() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+is_lsn()  { [[ "${1:-}" =~ ^[0-9A-Fa-f]+/[0-9A-Fa-f]+$ ]]; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -98,26 +104,18 @@ done
 [ -f "$SQL_FILE" ] || die "lipsește $SQL_FILE"
 command -v psql >/dev/null 2>&1 || die "psql nu e instalat"
 
-# --- DATABASE_URL, fără să afișăm ceva din .env ---------------------------
-if [ -z "${DATABASE_URL:-}" ]; then
-  [ -f "$ENV_FILE" ] || die "nu există $ENV_FILE și DATABASE_URL nu e setat"
-  set +u
-  set -a
-  # shellcheck disable=SC1090
-  . "$ENV_FILE" >/dev/null 2>&1 || { set +a; set -u; die "nu pot citi $ENV_FILE"; }
-  set +a
-  set -u
-fi
-[ -n "${DATABASE_URL:-}" ] || die "DATABASE_URL lipsește (mediu sau $ENV_FILE)"
+# --- conexiune: PGPASSWORD + URI fără parolă (m4) ---------------------------
+# shellcheck source=_pg-env.sh
+. "$SCRIPT_DIR/_pg-env.sh"
+pg_env_load "$ENV_FILE" || die "nu pot pregăti conexiunea (vezi mesajul de mai sus)"
 
 # --- helpers SQL ------------------------------------------------------------
-q() { psql "$DATABASE_URL" -X -q -At -v ON_ERROR_STOP=1 -c "$1"; }
+q() { psql "$PG_URI" -X -q -At -v ON_ERROR_STOP=1 -c "$1"; }
 db_bytes()    { q "SELECT pg_database_size(current_database())"; }
 heap_blocks() { q "SELECT pg_relation_size('public.audit_logs') / current_setting('block_size')::bigint"; }
-# Best-effort: pg_ls_waldir() cere pg_monitor; dacă nu merge => gol.
-wal_bytes()   { q "SELECT coalesce(sum(size), 0) FROM pg_ls_waldir()" 2>/dev/null || true; }
+wal_lsn()     { q "SELECT pg_current_wal_lsn()"; }
+wal_since()   { q "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '$1'::pg_lsn)::bigint"; }  # $1 validat cu is_lsn
 mb()          { echo $(( ${1:-0} / 1024 / 1024 )); }
-wal_str()     { if [ -n "${1:-}" ]; then echo "$(mb "$1") MB"; else echo "n/a (fără pg_monitor)"; fi; }
 rules_ok()    { [ "$(q "SELECT count(*) FROM pg_rules WHERE schemaname = 'public' AND tablename = 'audit_logs'
                        AND rulename IN ('audit_logs_no_update', 'audit_logs_no_delete')
                        AND definition ILIKE '%DO INSTEAD NOTHING%'" 2>/dev/null || echo 0)" = "2" ]; }
@@ -125,7 +123,7 @@ rules_ok()    { [ "$(q "SELECT count(*) FROM pg_rules WHERE schemaname = 'public
 run_sql() {  # run_sql <log> <psql -v args...>
   local log="$1"; shift
   set +e
-  psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 "$@" -f "$SQL_FILE" 2>&1 | tee -i -a "$log"
+  psql "$PG_URI" -X -v ON_ERROR_STOP=1 "$@" -f "$SQL_FILE" 2>&1 | tee -i -a "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   return "$rc"
@@ -138,8 +136,8 @@ save_state() {
     echo "end_block=$END_BLOCK"
     echo "next_block=$NEXT_BLOCK"
     echo "base_db_bytes=$BASE_DB"
-    echo "base_wal_bytes=$BASE_WAL"
     echo "max_chunk_growth_bytes=$MAX_CHUNK_GROWTH"
+    echo "max_chunk_wal_bytes=$MAX_CHUNK_WAL"
     echo "updated_at=$(date -Iseconds)"
   } > "$STATE_FILE.tmp"
   mv "$STATE_FILE.tmp" "$STATE_FILE"
@@ -153,14 +151,14 @@ load_state() {
       end_block)              END_BLOCK="$v" ;;
       next_block)             NEXT_BLOCK="$v" ;;
       base_db_bytes)          BASE_DB="$v" ;;
-      base_wal_bytes)         BASE_WAL="$v" ;;
       max_chunk_growth_bytes) MAX_CHUNK_GROWTH="$v" ;;
+      max_chunk_wal_bytes)    MAX_CHUNK_WAL="$v" ;;
     esac
   done < "$STATE_FILE"
   is_uint "${END_BLOCK:-}" && is_uint "${NEXT_BLOCK:-}" && is_uint "${BASE_DB:-}" \
     || die "fișier de stare invalid: $STATE_FILE"
   is_uint "${MAX_CHUNK_GROWTH:-}" || MAX_CHUNK_GROWTH=0
-  is_uint "${BASE_WAL:-}" || BASE_WAL=""
+  is_uint "${MAX_CHUNK_WAL:-}" || MAX_CHUNK_WAL=0
 }
 
 INTERRUPTED=0
@@ -176,15 +174,14 @@ if [ "$APPLY" -eq 0 ]; then
   run_sql "$LOG" -v apply=0 || die "dry-run-ul SQL a eșuat (vezi mai sus / $LOG)"
   END_BLOCK="$(heap_blocks)"
   DB_NOW="$(db_bytes)"
-  WAL_NOW="$(wal_bytes)"
   from=0
   if [ "$RESUME" -eq 1 ] && [ -f "$STATE_FILE" ]; then load_state; from="$NEXT_BLOCK"; fi
-  [ -n "$START_BLOCK" ] && from="$START_BLOCK"
+  if [ -n "$START_BLOCK" ]; then from="$START_BLOCK"; fi
   chunks=$(( (END_BLOCK - from + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS ))
   [ "$chunks" -ge 0 ] || chunks=0
   echo
   info "PLAN: blocuri [$from, $END_BLOCK) în $chunks bucăți de $CHUNK_BLOCKS blocuri (~$(( CHUNK_BLOCKS * 8 / 1024 )) MB heap/bucată), loturi de $BATCH_BLOCKS"
-  info "baza acum: $(mb "$DB_NOW") MB; oprire la +$MAX_GROWTH_MB MB; WAL acum: $(wal_str "$WAL_NOW")"
+  info "baza acum: $(mb "$DB_NOW") MB; oprire la +$MAX_GROWTH_MB MB; WAL: oprire la ${MAX_WAL_GROWTH_MB} MB/ședință (0 = fără); LSN acum $(wal_lsn)"
   info "VACUUM (ANALYZE) după fiecare bucată, pauză $PAUSE_SEC s. Verifică spațiul liber în dashboard-ul Supabase înainte."
   info "Pentru aplicare: $0 --apply"
   exit 0
@@ -193,19 +190,25 @@ fi
 # --- APPLY ------------------------------------------------------------------
 if [ "$RESUME" -eq 1 ]; then
   load_state
-  info "RELUARE din $STATE_FILE: blocuri [$NEXT_BLOCK, $END_BLOCK), bază disc $(mb "$BASE_DB") MB"
+  info "RELUARE din $STATE_FILE: blocuri [$NEXT_BLOCK, $END_BLOCK), bază disc $(mb "$BASE_DB") MB (păstrată)"
 else
   [ ! -f "$STATE_FILE" ] || die "există deja o rulare începută ($STATE_FILE). Folosește --resume, sau șterge fișierul dacă vrei o bază nouă."
   END_BLOCK="$(heap_blocks)"
   NEXT_BLOCK="${START_BLOCK:-0}"
   BASE_DB="$(db_bytes)"
-  BASE_WAL="$(wal_bytes)"
   MAX_CHUNK_GROWTH=0
+  MAX_CHUNK_WAL=0
   # Rândurile scrise după 00102 sunt deja curate, iar versiunile noi create de
   # purjare ajung tot curate — limita fixă de bloc final e corectă.
   save_state
   info "RULARE NOUĂ: blocuri [$NEXT_BLOCK, $END_BLOCK), bază disc $(mb "$BASE_DB") MB, limită +$MAX_GROWTH_MB MB"
 fi
+
+# Baza WAL e per ședință (inclusiv la --resume): WAL-ul ședințelor anterioare a
+# fost reciclat / arhivat între timp.
+BASE_LSN="$(wal_lsn)"
+is_lsn "$BASE_LSN" || die "pg_current_wal_lsn() a întors o valoare neașteptată"
+info "garda WAL: ${MAX_WAL_GROWTH_MB} MB/ședință (0 = dezactivată), LSN de start $BASE_LSN"
 
 LIMIT_BYTES=$(( MAX_GROWTH_MB * 1024 * 1024 ))
 WAL_LIMIT_BYTES=$(( MAX_WAL_GROWTH_MB * 1024 * 1024 ))
@@ -218,16 +221,15 @@ while [ "$NEXT_BLOCK" -lt "$END_BLOCK" ]; do
   DB_NOW="$(db_bytes)"
   growth=$(( DB_NOW - BASE_DB ))
   if [ $(( growth + MAX_CHUNK_GROWTH )) -gt "$LIMIT_BYTES" ]; then
-    info "OPRIT înainte de bucata următoare: creștere $(mb "$growth") MB + max/bucată $(mb "$MAX_CHUNK_GROWTH") MB > limita $MAX_GROWTH_MB MB."
-    info "Așteaptă (checkpoint / arhivare WAL / autovacuum), verifică discul, apoi: $0 --apply --resume [--max-growth-mb N]"
+    info "OPRIT înainte de bucata următoare: disc +$(mb "$growth") MB + max/bucată $(mb "$MAX_CHUNK_GROWTH") MB > limita $MAX_GROWTH_MB MB."
+    info "Verifică discul (dashboard), apoi: $0 --apply --resume [--max-growth-mb N]"
     exit 2
   fi
-  if [ "$MAX_WAL_GROWTH_MB" -gt 0 ] && [ -n "${BASE_WAL:-}" ]; then
-    WAL_NOW="$(wal_bytes)"
-    if [ -n "$WAL_NOW" ] && [ $(( WAL_NOW - BASE_WAL )) -gt "$WAL_LIMIT_BYTES" ]; then
-      info "OPRIT: WAL a crescut cu $(mb $(( WAL_NOW - BASE_WAL ))) MB > $MAX_WAL_GROWTH_MB MB. Reia mai târziu cu --resume."
-      exit 2
-    fi
+  WAL_NOW="$(wal_since "$BASE_LSN")"
+  if [ "$MAX_WAL_GROWTH_MB" -gt 0 ] && [ $(( WAL_NOW + MAX_CHUNK_WAL )) -gt "$WAL_LIMIT_BYTES" ]; then
+    info "OPRIT înainte de bucata următoare: WAL generat $(mb "$WAL_NOW") MB + max/bucată $(mb "$MAX_CHUNK_WAL") MB > limita $MAX_WAL_GROWTH_MB MB."
+    info "Lasă checkpoint-ul / arhivarea să recicleze WAL-ul (de regulă 10-30 min), apoi: $0 --apply --resume"
+    exit 2
   fi
 
   i=$(( i + 1 ))
@@ -235,9 +237,10 @@ while [ "$NEXT_BLOCK" -lt "$END_BLOCK" ]; do
   [ "$stop" -le "$END_BLOCK" ] || stop="$END_BLOCK"
   pct=$(( NEXT_BLOCK * 100 / (END_BLOCK > 0 ? END_BLOCK : 1) ))
   echo
-  info "=== bucata $i/$total_chunks: blocuri [$NEXT_BLOCK, $stop) — $pct% gata; disc +$(mb "$growth") MB față de bază"
+  info "=== bucata $i/$total_chunks: blocuri [$NEXT_BLOCK, $stop) — $pct% gata; disc +$(mb "$growth") MB, WAL ședință $(mb "$WAL_NOW") MB"
 
   before="$DB_NOW"
+  wal_before="$WAL_NOW"
   seg_start=$(wc -l < "$LOG" 2>/dev/null || echo 0)
   if ! run_sql "$LOG" -v apply=1 -v runner=1 -v start_block="$NEXT_BLOCK" -v stop_block="$stop" \
          -v batch_blocks="$BATCH_BLOCKS" -v sleep_ms="$SLEEP_MS"; then
@@ -264,7 +267,7 @@ while [ "$NEXT_BLOCK" -lt "$END_BLOCK" ]; do
   save_state
 
   info "VACUUM (ANALYZE) public.audit_logs…"
-  if ! psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 \
+  if ! psql "$PG_URI" -X -q -v ON_ERROR_STOP=1 \
          -c "SET statement_timeout = 0" -c "VACUUM (ANALYZE) public.audit_logs" 2>&1 | tee -i -a "$LOG"; then
     info "VACUUM a eșuat — progresul e salvat; rulează VACUUM manual, apoi $0 --apply --resume"
     exit 1
@@ -273,9 +276,11 @@ while [ "$NEXT_BLOCK" -lt "$END_BLOCK" ]; do
   after="$(db_bytes)"
   chunk_growth=$(( after - before ))
   [ "$chunk_growth" -le "$MAX_CHUNK_GROWTH" ] || MAX_CHUNK_GROWTH="$chunk_growth"
+  WAL_NOW="$(wal_since "$BASE_LSN")"
+  chunk_wal=$(( WAL_NOW - wal_before ))
+  [ "$chunk_wal" -le "$MAX_CHUNK_WAL" ] || MAX_CHUNK_WAL="$chunk_wal"
   save_state
-  WAL_NOW="$(wal_bytes)"
-  info "bucata $i gata: disc $(mb "$after") MB (bucata $(mb "$chunk_growth") MB, total +$(mb $(( after - BASE_DB ))) MB); WAL $(wal_str "$WAL_NOW")"
+  info "bucata $i gata: disc $(mb "$after") MB (bucata $(mb "$chunk_growth") MB, total +$(mb $(( after - BASE_DB ))) MB); WAL bucata $(mb "$chunk_wal") MB, ședința $(mb "$WAL_NOW") MB"
 
   if [ "$NEXT_BLOCK" -lt "$END_BLOCK" ] && [ "$PAUSE_SEC" -gt 0 ] && [ "$INTERRUPTED" -eq 0 ]; then
     sleep "$PAUSE_SEC" || true

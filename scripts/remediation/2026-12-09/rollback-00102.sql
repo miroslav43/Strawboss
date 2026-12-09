@@ -168,6 +168,14 @@ END $$;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES    TO anon, authenticated;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated;
+-- Default-ul GLOBAL (fără IN SCHEMA) revocat de 00102 §3d: înapoi la cel
+-- implicit (EXECUTE pentru PUBLIC) — Postgres șterge rândul din pg_default_acl
+-- când ACL-ul redevine cel implicit. REVOKE ... FROM PUBLIC din 00102 §3a/3b pe
+-- tabele/secvențe nu se reface: default ACL-ul din snapshot (r/S pentru
+-- postgres în public) nu numește PUBLIC și nicio migrație nu face GRANT ... TO
+-- PUBLIC, deci acele REVOKE n-au avut ce scoate. Snapshot-ul nu avea nici rând
+-- global (namespace 0) pentru postgres — exact starea refăcută de linia de jos.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
 
 DO $$
 BEGIN

@@ -9,18 +9,18 @@
 -- PITR). Aplicarea cere AMBELE variabile: -v apply=1 -v approved=1; fără
 -- approved=1 scriptul refuză chiar și cu apply=1.
 --
--- CRITERIUL (strict, intenționat mai îngust decât „changed_fields ⊆ zgomot"):
+-- CRITERIUL:
 --     table_name = 'users' AND operation = 'update'
 --     AND changed_fields @> {last_seen_at}
 --     AND changed_fields <@ {last_seen_at, updated_at, sync_version}
---   De ce trebuie să conțină last_seen_at: după purge-audit-sensitive-keys.sql
---   cheile pin / password_hash sunt scoase și din changed_fields, deci un rând
---   care consemna o SCHIMBARE DE PIN ({pin, updated_at, sync_version}) arată
---   după purjare exact ca zgomotul ({updated_at, sync_version}). Un ping de
---   prezență schimbă mereu last_seen_at; o schimbare de PIN / parolă nu (sunt
---   endpoint-uri diferite) — deci rândurile fără last_seen_at rămân, oricând
---   ar rula scriptul (înainte sau după purjare). Cost: rămân și no-op-urile
---   pure ({updated_at, sync_version} sau {}), puține.
+--   Un rând care consemnează o schimbare de PIN / parolă NU se califică
+--   niciodată: numele coloanei rămâne în changed_fields (00102 §1 și purjarea
+--   redactează doar VALORILE — review D1-m3), deci {pin, …} / {password_hash, …}
+--   nu e submulțime a zgomotului, nici împreună cu last_seen_at în același
+--   UPDATE. Condiția „conține last_seen_at" e plasă în plus: un ping de prezență
+--   schimbă mereu last_seen_at, deci se șterge doar ce e sigur prezență; rămân
+--   no-op-urile pure ({updated_at, sync_version} sau {}), puține. Rândurile cu
+--   changed_fields NULL nu se califică.
 --   PRECONDIȚIE: 00102 aplicată (audit_trigger_func nu mai scrie zgomotul),
 --   altfel rândurile s-ar umple la loc. Scriptul verifică singur.
 --
@@ -36,7 +36,8 @@
 -- RULE-UL audit_logs_no_delete — exact ca la purjare: fiecare lot e O SINGURĂ
 -- tranzacție DROP RULE -> DELETE -> CREATE RULE -> COMMIT (DDL tranzacțional:
 -- nimeni nu vede tabela fără RULE; un lot căzut se anulează cu RULE-ul neatins).
--- PASUL 4 îl re-asigură și verifică ambele RULE-uri. Pe durata unui lot
+-- PASUL 4 îl recreează doar dacă lipsește și verifică ambele RULE-uri.
+-- NU rula în paralel cu purjarea sau cu 00107 (aceleași lock-uri pe audit_logs). Pe durata unui lot
 -- audit_logs e ACCESS EXCLUSIVE câteva secunde (scrierile auditate așteaptă).
 --
 -- DISC: DELETE nu crește heap-ul (doar marchează rânduri moarte); WAL moderat.
@@ -217,9 +218,23 @@ CALL pg_temp.delete_presence_noise_audit(:start_block, :stop_block, :batch_block
 -- PASUL 4 — FINAL, OBLIGATORIU: RULE-ul (re)asigurat (doar cu apply=1) și
 -- verificarea ambelor RULE-uri la fiecare execuție, inclusiv dry-run.
 -- ============================================================
-\echo '== PASUL 4: RULE audit_logs_no_delete (re)asigurat + verificare'
+\echo '== PASUL 4: RULE-urile audit_logs (re)asigurate dacă lipsesc + verificare'
+-- Recreat DOAR dacă lipsește din pg_rules — fără CREATE OR REPLACE necondiționat
+-- (ar lua ACCESS EXCLUSIVE pe audit_logs degeaba; review D1-m6).
 \if :apply
-CREATE OR REPLACE RULE audit_logs_no_delete AS ON DELETE TO public.audit_logs DO INSTEAD NOTHING;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_rules WHERE schemaname = 'public' AND tablename = 'audit_logs'
+                 AND rulename = 'audit_logs_no_delete' AND definition ILIKE '%DO INSTEAD NOTHING%') THEN
+    RAISE WARNING 'audit_logs_no_delete lipsea — recreat';
+    CREATE OR REPLACE RULE audit_logs_no_delete AS ON DELETE TO public.audit_logs DO INSTEAD NOTHING;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_rules WHERE schemaname = 'public' AND tablename = 'audit_logs'
+                 AND rulename = 'audit_logs_no_update' AND definition ILIKE '%DO INSTEAD NOTHING%') THEN
+    RAISE WARNING 'audit_logs_no_update lipsea — recreat';
+    CREATE OR REPLACE RULE audit_logs_no_update AS ON UPDATE TO public.audit_logs DO INSTEAD NOTHING;
+  END IF;
+END $$;
 \endif
 
 DO $$

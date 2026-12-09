@@ -12,7 +12,18 @@
 -- ============================================================
 
 -- Migrate any existing 'dispatcher' users to 'driver' before type change.
-UPDATE public.users SET role = 'driver' WHERE role = 'dispatcher';
+-- Val 1 / D1 (2026-12-09, review m7): only on the FIRST run — i.e. while the
+-- rename below has not happened yet (no user_role_old). 00104 puts 'dispatcher'
+-- back on user_role; without this guard a re-run of this file would demote
+-- every real dispatcher to driver (today the statement only "fails safe"
+-- because the label is missing). role::text so the guarded branch never
+-- depends on the label existing.
+DO $$
+BEGIN
+  IF to_regtype('public.user_role_old') IS NULL THEN
+    UPDATE public.users SET role = 'driver' WHERE role::text = 'dispatcher';
+  END IF;
+END $$;
 
 -- Rename existing enum so we can reuse the name.
 ALTER TYPE user_role RENAME TO user_role_old;

@@ -19,14 +19,16 @@
 -- for real, BEFORE 00104 repairs user_role() and re-arms every policy.
 --
 -- WHAT (all of it re-asserted on every run):
---   1. audit_trigger_func: redacts pin / password_hash / public_sign_token and
---      skips UPDATEs that only touch bookkeeping columns (presence pings).
+--   1. audit_trigger_func: redacts the VALUES of pin / password_hash /
+--      public_sign_token (names stay in changed_fields) and skips UPDATEs that
+--      only touch bookkeeping columns (presence pings).
 --   2. users guard trigger: role / organization_id / pin / password_hash (and
 --      any 'super_admin' row) can only be written by postgres / supabase_admin /
 --      service_role / supabase_auth_admin — closes F11 even if a grant reappears.
 --   3. REVOKE ALL on every table/view/sequence/function we own in public from
---      anon + authenticated (functions: also from PUBLIC); default privileges
---      of `postgres` in public no longer hand them out to new objects.
+--      PUBLIC + anon + authenticated; default privileges of `postgres` in
+--      public no longer hand them out to new objects, and (globally) new
+--      functions of `postgres` no longer get EXECUTE for PUBLIC.
 --   4. Minimal re-GRANT for Realtime (apps/admin-web/src/lib/realtime.tsx):
 --      SELECT on the 9 subscribed tables — column-level, without the
 --      secret-like columns, on any of them that has one (trips:
@@ -38,20 +40,27 @@
 --      farmtrack_events) lose every policy (RLS stays ON = deny all);
 --      geofence_events / device_push_tokens admin policies become org-scoped;
 --      the cross-org non-admin read policies on machines / delivery_destinations
---      (both now SELECT-able for Realtime) become org-scoped too.
+--      / parcels become org-scoped too. When any of this is still pending, the
+--      13 touched tables are locked up front in one NOWAIT statement (7.0).
 --   7. N05: trip_courses -> security_invoker + REVOKE; spatial_ref_sys best-effort.
 --   8. Self-check: the transaction aborts if any grant outside the allow-list
 --      survives, or if `authenticated` lost a privilege Realtime needs.
 --
--- APPLY (Val 1): psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --single-transaction -f <this file>
+-- APPLY (Val 1), with retries on lock conflicts (55P03 / 40P01) — section 7.0
+-- uses NOWAIT, so a busy moment fails fast and is simply retried:
+--   scripts/remediation/2026-12-09/apply-migration-retry.sh supabase/migrations/00102_security_lockdown.sql
+-- (= psql -X -v ON_ERROR_STOP=1 --single-transaction -f <this file>, in a loop).
+-- Best at night: an autovacuum on audit_logs / users also blocks NOWAIT —
+-- raise --tries if needed. Never during the audit purge.
 -- Then run scripts/remediation/2026-12-09/verify-00102.sql.
 -- Rollback (grants + guard trigger): scripts/remediation/2026-12-09/rollback-00102.sql.
 --
--- IDEMPOTENCY: scripts/05-db.sh re-runs every file on each `db:migrate`, each in
--- its own `psql --single-transaction` WITHOUT ON_ERROR_STOP (an error rolls the
--- whole file back yet prints "ok"). Every statement here is re-runnable, and the
--- DDL on hot tables (users, trips, audit_logs, machines …) is conditional so a
--- re-run takes no AccessExclusive lock when the state is already right.
+-- IDEMPOTENCY: the old scripts/05-db.sh re-ran every file on each `db:migrate`
+-- (`psql --single-transaction` WITHOUT ON_ERROR_STOP: an error rolled the whole
+-- file back yet printed "ok"); the ledger runner that replaces it applies each
+-- file once. Either way every statement here is re-runnable, and the DDL on hot
+-- tables (users, trips, audit_logs, machines …) is conditional so a re-run takes
+-- no AccessExclusive lock when the state is already right.
 -- OLDER FILES PATCHED AT THE SOURCE (same commit series) so that a full
 -- db:migrate re-run never re-opens anything, not even for the seconds between
 -- the old file and this one:
@@ -84,14 +93,15 @@ END $$;
 -- ============================================================
 -- 1. audit_trigger_func — redacted + presence-noise free (F12, F58).
 --    Same columns and semantics as the last definition (00023:27-51); changes:
---      * pin / password_hash / public_sign_token are stripped from old_values,
---        new_values and changed_fields (the values are credentials);
+--      * the VALUES of pin / password_hash / public_sign_token are stripped
+--        from old_values and new_values (they are credentials). Their NAMES
+--        stay in changed_fields: "pin changed at T by U" is legitimate audit
+--        information and not a secret (review D1-m3);
 --      * an UPDATE whose changed columns are all bookkeeping (last_seen_at,
 --        updated_at, sync_version) is not logged: that is the ~700k presence
 --        pings on users.last_seen_at plus genuine no-op UPDATEs (set_updated_at
---        / set_sync_version always bump those two). The skip decision is made on
---        the UNREDACTED change set, so a PIN-only change still leaves a row
---        (with the value removed) — the event stays visible, the secret does not;
+--        / set_sync_version always bump those two). A PIN-only change therefore
+--        still leaves a row with 'pin' in changed_fields and no value;
 --      * NULLIF on app.user_id so a reset custom GUC ('') cannot raise.
 --    meteo.service.ts reads parcels rows (harvest_status) — unaffected.
 --    SECURITY INVOKER (as live today); search_path pinned.
@@ -130,10 +140,9 @@ BEGIN
     END IF;
     INSERT INTO public.audit_logs (table_name, record_id, operation, old_values, new_values,
                                    changed_fields, user_id, created_at)
+    -- Values redacted, field names kept (changed_fields is not secret).
     VALUES (TG_TABLE_NAME, NEW.id, 'update', v_old - c_redact, v_new - c_redact,
-            ARRAY(SELECT u.f FROM unnest(v_changed) WITH ORDINALITY AS u(f, ord)
-                  WHERE u.f <> ALL (c_redact) ORDER BY u.ord),
-            v_user, NOW());
+            v_changed, v_user, NOW());
     RETURN NEW;
   ELSIF TG_OP = 'DELETE' THEN
     INSERT INTO public.audit_logs (table_name, record_id, operation, old_values, user_id, created_at)
@@ -183,7 +192,9 @@ END;
 $$;
 
 -- ============================================================
--- 3. REVOKE everything we own in public from anon + authenticated (F11/F12/N05).
+-- 3. REVOKE everything we own in public from PUBLIC + anon + authenticated
+--    (F11/F12/N05). PUBLIC holds nothing on our tables today (the default ACL
+--    names the roles explicitly); revoking it closes the indirect path for good.
 --    Objects owned by us: REVOKE is NOT guarded — a failure aborts the file.
 --    Objects we do not own (PostGIS: spatial_ref_sys, geometry_columns,
 --    geography_columns — owned by supabase_admin): best effort, WARNING if the
@@ -214,10 +225,10 @@ BEGIN
     ORDER BY c.relname
   LOOP
     IF r.owned AND NOT r.ext_member THEN
-      EXECUTE format('REVOKE ALL ON TABLE %s FROM anon, authenticated', r.rel);
+      EXECUTE format('REVOKE ALL ON TABLE %s FROM PUBLIC, anon, authenticated', r.rel);
     ELSE
       BEGIN
-        EXECUTE format('REVOKE ALL ON TABLE %s FROM anon, authenticated', r.rel);
+        EXECUTE format('REVOKE ALL ON TABLE %s FROM PUBLIC, anon, authenticated', r.rel);
       EXCEPTION WHEN insufficient_privilege THEN
         RAISE WARNING '00102: REVOKE on % refused (owner %): %', r.rel, r.owner, SQLERRM;
       END;
@@ -243,10 +254,10 @@ BEGIN
     ORDER BY c.relname
   LOOP
     IF r.owned AND NOT r.ext_member THEN
-      EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM anon, authenticated', r.rel);
+      EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM PUBLIC, anon, authenticated', r.rel);
     ELSE
       BEGIN
-        EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM anon, authenticated', r.rel);
+        EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM PUBLIC, anon, authenticated', r.rel);
       EXCEPTION WHEN insufficient_privilege THEN
         RAISE WARNING '00102: REVOKE on sequence % refused (owner %): %', r.rel, r.owner, SQLERRM;
       END;
@@ -284,6 +295,14 @@ END $$;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON TABLES    FROM anon, authenticated;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon, authenticated;
+-- Global (no IN SCHEMA, review D1-m1): the built-in default gives EXECUTE on
+-- every new function to PUBLIC, and a per-schema entry can only ADD to the
+-- global one — so without this every future (SECURITY DEFINER!) function of
+-- postgres would again be callable by anon. Leaves a pg_default_acl row
+-- (postgres, namespace 0, 'f') granting EXECUTE to the owner only; new
+-- functions in public still get service_role from the per-schema entry. A
+-- future RLS helper must be GRANTed to authenticated explicitly (fail-closed).
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 
 -- supabase_admin has the same default ACL in public (affects objects created by
 -- extension installs/upgrades). postgres is normally not allowed to change it.
@@ -392,6 +411,119 @@ BEGIN
 END $$;
 
 -- ============================================================
+-- 7.0 Up-front locks (review D1-M1). Sections 7a-8c take ACCESS EXCLUSIVE on
+--     up to 13 tables, most of them hot and audited. Taken one by one, in
+--     statement order, they can deadlock with ordinary traffic: every audited
+--     write locks its own table and THEN audit_logs, while this file would hold
+--     e.g. trips and then ask for audit_logs. So, ONLY when some section still
+--     has work to do (first apply, or drift), every table those sections touch
+--     is locked in ONE statement, in a fixed order (audit_logs first, then
+--     alphabetical), with NOWAIT: a busy table fails the file at once
+--     (SQLSTATE 55P03, whole transaction rolled back, nothing applied) instead
+--     of queueing behind writers and blocking them in turn. Retry with
+--     scripts/remediation/2026-12-09/apply-migration-retry.sh. A re-run with
+--     nothing pending takes no lock at all.
+--     The pending checks below MIRROR the conditions of 7a, 7b, 7c, 8a, 8b, 8c
+--     (keep them in sync; a missed case only means that section locks its own
+--     table later, without this protection).
+-- ============================================================
+DO $$
+DECLARE
+  v_pending text[] := '{}';
+BEGIN
+  -- 7a
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public'
+             AND tablename = 'geofence_events' AND policyname = 'admin_all_ge')
+     OR NOT EXISTS (
+       SELECT 1 FROM pg_policies
+       WHERE schemaname = 'public' AND tablename = 'geofence_events'
+         AND policyname = 'admin_org_geofence_events'
+         AND permissive = 'PERMISSIVE' AND cmd = 'ALL' AND roles = '{public}'::name[]
+         AND qual       LIKE '%user_org_id()%' AND qual       LIKE '%machines%'
+         AND with_check LIKE '%user_org_id()%' AND with_check LIKE '%machines%') THEN
+    v_pending := v_pending || '7a'::text;
+  END IF;
+
+  -- 7b
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public'
+             AND tablename = 'device_push_tokens' AND policyname = 'admin_tokens')
+     OR NOT EXISTS (
+       SELECT 1 FROM pg_policies
+       WHERE schemaname = 'public' AND tablename = 'device_push_tokens'
+         AND policyname = 'admin_org_device_push_tokens'
+         AND permissive = 'PERMISSIVE' AND cmd = 'ALL' AND roles = '{public}'::name[]
+         AND qual       LIKE '%user_org_id()%' AND qual       LIKE '%users%'
+         AND with_check LIKE '%user_org_id()%' AND with_check LIKE '%users%') THEN
+    v_pending := v_pending || '7b'::text;
+  END IF;
+
+  -- 7c
+  IF EXISTS (
+    SELECT 1
+    FROM (VALUES ('machines', 'driver_read_machines'), ('machines', 'loader_op_read_machines'),
+                 ('machines', 'baler_op_read_machines'), ('delivery_destinations', 'driver_read_delivery_dest'),
+                 ('parcels', 'driver_read_parcels'), ('parcels', 'loader_op_read_parcels'),
+                 ('parcels', 'baler_op_read_parcels')) AS v(tbl, pol)
+    WHERE NOT EXISTS (SELECT 1 FROM pg_policies
+                      WHERE schemaname = 'public' AND tablename = v.tbl AND policyname = v.pol
+                        AND qual LIKE '%user_org_id()%')) THEN
+    v_pending := v_pending || '7c'::text;
+  END IF;
+
+  -- 8a
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                 WHERE tgrelid = 'public.users'::regclass AND tgname = 'trg_users_guard_privileged'
+                   AND NOT tgisinternal AND tgenabled <> 'D') THEN
+    v_pending := v_pending || '8a'::text;
+  END IF;
+
+  -- 8b
+  IF EXISTS (
+    SELECT 1 FROM unnest(ARRAY['trips', 'bale_loads', 'fuel_logs', 'task_assignments']) AS t(name)
+    WHERE EXISTS (SELECT 1 FROM pg_trigger
+                  WHERE tgrelid = format('public.%I', t.name)::regclass
+                    AND tgname = format('trg_%s_audit', t.name) AND NOT tgisinternal)
+      AND EXISTS (SELECT 1 FROM pg_trigger
+                  WHERE tgrelid = format('public.%I', t.name)::regclass
+                    AND tgname = 'audit_trigger' AND NOT tgisinternal)) THEN
+    v_pending := v_pending || '8b'::text;
+  END IF;
+
+  -- 8c
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public'
+             AND tablename IN ('audit_logs', 'sync_idempotency', 'farmtrack_events'))
+     OR EXISTS (SELECT 1 FROM pg_class
+                WHERE oid IN ('public.audit_logs'::regclass, 'public.sync_idempotency'::regclass,
+                              'public.farmtrack_events'::regclass)
+                  AND NOT relrowsecurity) THEN
+    v_pending := v_pending || '8c'::text;
+  END IF;
+
+  IF cardinality(v_pending) = 0 THEN
+    RAISE NOTICE '00102: sections 7-8 already in place — no table lock taken';
+    RETURN;
+  END IF;
+
+  RAISE NOTICE '00102: pending work in % — locking the 13 touched tables (ACCESS EXCLUSIVE, NOWAIT)',
+    array_to_string(v_pending, ', ');
+  LOCK TABLE
+    public.audit_logs,
+    public.bale_loads,
+    public.delivery_destinations,
+    public.device_push_tokens,
+    public.farmtrack_events,
+    public.fuel_logs,
+    public.geofence_events,
+    public.machines,
+    public.parcels,
+    public.sync_idempotency,
+    public.task_assignments,
+    public.trips,
+    public.users
+  IN ACCESS EXCLUSIVE MODE NOWAIT;
+END $$;
+
+-- ============================================================
 -- 7. Policies on low-traffic tables.
 -- 7a. geofence_events (no organization_id column): admin scoped through the
 --     machine's org. `machines` is SELECT-able by authenticated (section 4) and
@@ -473,7 +605,11 @@ END $$;
 --     could read org B's fleet (plates, owner CUI) and depots through the Data
 --     API. No client reads them directly (mobile goes through the backend), so
 --     scoping them to the caller's org changes nothing functionally.
+--     parcels (review D1-m2): same role-only read policies from 00008/00009;
+--     authenticated reads only parcels(id, organization_id) after section 4,
+--     but the rows would still be cross-org — scoped the same way.
 --     Conditional: only rewritten while still unscoped (machines is hot).
+--     KEEP IN SYNC with the pending-work check in section 7.0.
 DO $$
 DECLARE
   p record;
@@ -483,7 +619,10 @@ BEGIN
       ('machines',              'driver_read_machines',      'driver'),
       ('machines',              'loader_op_read_machines',   'loader_operator'),
       ('machines',              'baler_op_read_machines',    'baler_operator'),
-      ('delivery_destinations', 'driver_read_delivery_dest', 'driver')
+      ('delivery_destinations', 'driver_read_delivery_dest', 'driver'),
+      ('parcels',               'driver_read_parcels',       'driver'),
+      ('parcels',               'loader_op_read_parcels',    'loader_operator'),
+      ('parcels',               'baler_op_read_parcels',     'baler_operator')
     ) AS v(tbl, pol, role_name)
   LOOP
     IF NOT EXISTS (
@@ -594,12 +733,12 @@ BEGIN
     AND pg_has_role(current_user, c.relowner, 'USAGE')
     AND NOT EXISTS (SELECT 1 FROM pg_depend d
                     WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
-    AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)
+    AND a.grantee = ANY (ARRAY['anon'::regrole::oid, 'authenticated'::regrole::oid, 0::oid])  -- 0 = PUBLIC
     AND NOT (a.grantee = 'authenticated'::regrole
              AND a.privilege_type = 'SELECT'
              AND c.oid = ANY (v_realtime::oid[]));
   IF v_bad IS NOT NULL THEN
-    RAISE EXCEPTION '00102 self-check: unexpected table grants survive: %', v_bad;
+    RAISE EXCEPTION '00102 self-check: unexpected table grants survive (0 = PUBLIC): %', v_bad;
   END IF;
 
   -- 9b. column-level ACL entries: only the allow-list
@@ -610,7 +749,7 @@ BEGIN
   CROSS JOIN LATERAL aclexplode(at.attacl) a
   WHERE c.relnamespace = 'public'::regnamespace
     AND at.attacl IS NOT NULL
-    AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)
+    AND a.grantee = ANY (ARRAY['anon'::regrole::oid, 'authenticated'::regrole::oid, 0::oid])
     AND NOT (a.grantee = 'authenticated'::regrole AND a.privilege_type = 'SELECT' AND (
                (c.oid = 'public.users'::regclass AND at.attname IN
                   ('id', 'organization_id', 'role', 'deleted_at', 'assigned_machine_id', 'assigned_delivery_destination_id'))
@@ -704,6 +843,18 @@ BEGIN
       AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)
   ) THEN
     RAISE EXCEPTION '00102 self-check: default privileges of postgres in public still grant anon/authenticated';
+  END IF;
+
+  -- 9d'. global default for postgres functions: the row must exist (without it
+  --      the built-in default = EXECUTE to PUBLIC applies) and must not name PUBLIC.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_default_acl d
+    WHERE d.defaclrole = 'postgres'::regrole
+      AND d.defaclnamespace = 0
+      AND d.defaclobjtype = 'f'
+      AND NOT EXISTS (SELECT 1 FROM aclexplode(d.defaclacl) a WHERE a.grantee = 0)
+  ) THEN
+    RAISE EXCEPTION '00102 self-check: global default privileges of postgres still give EXECUTE on new functions to PUBLIC';
   END IF;
 
   -- 9e. guard trigger present, enabled, and on an INVOKER function

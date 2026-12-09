@@ -1,6 +1,8 @@
 -- scripts/remediation/2026-12-09/purge-audit-sensitive-keys.sql
--- F12 — scoate cheile pin / password_hash / public_sign_token din istoricul
--- audit_logs (old_values, new_values, changed_fields). Decizia utilizatorului:
+-- F12 — scoate VALORILE pin / password_hash / public_sign_token din istoricul
+-- audit_logs (cheile din old_values / new_values). changed_fields NU se atinge:
+-- numele coloanei („pin s-a schimbat") nu e secret și rămâne auditabil — la fel
+-- ca în audit_trigger_func din 00102 (review D1-m3). Decizia utilizatorului:
 -- DOAR purjare, fără rotirea PIN-urilor. Backup-urile / PITR anterioare rămân
 -- material compromis (risc asumat).
 --
@@ -28,6 +30,7 @@
 --   baza crește peste o limită, reluare din fișierul de stare. Runner-ul trece
 --   -v runner=1: se sar numărătorile pe toată tabela (PASUL 1, PASUL 6) și
 --   VACUUM-ul (PASUL 5), pe care le face el o singură dată / între bucăți.
+--   NU rula în paralel cu 00102 / 00107 / delete-presence-noise-audit.sql.
 --
 -- DE CE NU SE POATE „UITA" RULE-UL audit_logs_no_update:
 --   Fiecare lot e O SINGURĂ tranzacție: DROP RULE -> UPDATE -> CREATE RULE ->
@@ -109,12 +112,10 @@ SELECT table_name,
        count(*) AS rows_with_keys,
        count(*) FILTER (WHERE old_values ? 'pin' OR new_values ? 'pin') AS with_pin,
        count(*) FILTER (WHERE old_values ? 'password_hash' OR new_values ? 'password_hash') AS with_password_hash,
-       count(*) FILTER (WHERE old_values ? 'public_sign_token' OR new_values ? 'public_sign_token') AS with_sign_token,
-       count(*) FILTER (WHERE changed_fields && ARRAY['pin', 'password_hash', 'public_sign_token']) AS in_changed_fields
+       count(*) FILTER (WHERE old_values ? 'public_sign_token' OR new_values ? 'public_sign_token') AS with_sign_token
 FROM public.audit_logs
 WHERE old_values ?| ARRAY['pin', 'password_hash', 'public_sign_token']
    OR new_values ?| ARRAY['pin', 'password_hash', 'public_sign_token']
-   OR changed_fields && ARRAY['pin', 'password_hash', 'public_sign_token']
 GROUP BY table_name
 ORDER BY table_name;
 \endif
@@ -130,7 +131,7 @@ SELECT pg_size_pretty(pg_relation_size('public.audit_logs'))       AS heap,
 EXPLAIN (COSTS OFF)
 SELECT 1 FROM public.audit_logs
 WHERE ctid >= '(0,0)'::tid AND ctid < '(2000,0)'::tid
-  AND (old_values ?| ARRAY['pin'] OR new_values ?| ARRAY['pin'] OR changed_fields && ARRAY['pin']);
+  AND (old_values ?| ARRAY['pin'] OR new_values ?| ARRAY['pin']);
 \endif
 
 \if :apply
@@ -175,18 +176,11 @@ BEGIN
 
     EXECUTE $upd$
       UPDATE public.audit_logs
-         SET old_values     = old_values - $1,
-             new_values     = new_values - $1,
-             changed_fields = CASE
-                                WHEN changed_fields && $1 THEN
-                                  ARRAY(SELECT u.f
-                                        FROM unnest(changed_fields) WITH ORDINALITY AS u(f, ord)
-                                        WHERE u.f <> ALL ($1)
-                                        ORDER BY u.ord)
-                                ELSE changed_fields
-                              END
+         SET old_values = old_values - $1,
+             new_values = new_values - $1
        WHERE ctid >= $2 AND ctid < $3
-         AND (old_values ?| $1 OR new_values ?| $1 OR changed_fields && $1)
+         -- idempotent: a row already purged no longer qualifies
+         AND (old_values ?| $1 OR new_values ?| $1)
     $upd$
     USING c_keys, format('(%s,0)', v_from)::tid, format('(%s,0)', v_to)::tid;
     GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -223,15 +217,29 @@ CALL pg_temp.purge_audit_sensitive_keys(:start_block, :stop_block, :batch_blocks
 \endif
 
 -- ============================================================
--- PASUL 4 — FINAL, OBLIGATORIU. Cu apply=1 RULE-ul e (re)creat exact ca în
--- 00005 (idempotent); la fiecare execuție, inclusiv dry-run, verificarea de mai
--- jos aruncă eroare dacă lipsește. Dacă scriptul a fost omorât înainte de acest
--- pas (RULE-ul ar trebui oricum să fie prezent — vezi antetul), rulează manual:
+-- PASUL 4 — FINAL, OBLIGATORIU. Cu apply=1 un RULE e recreat (exact ca în
+-- 00005) DOAR dacă lipsește din pg_rules — fără CREATE OR REPLACE necondiționat,
+-- care ar lua ACCESS EXCLUSIVE pe audit_logs degeaba (review D1-m6). La fiecare
+-- execuție, inclusiv dry-run, verificarea de mai jos aruncă eroare dacă lipsește.
+-- Dacă scriptul a fost omorât înainte de acest pas (RULE-ul ar trebui oricum să
+-- fie prezent — vezi antetul), rulează manual:
 --   CREATE OR REPLACE RULE audit_logs_no_update AS ON UPDATE TO public.audit_logs DO INSTEAD NOTHING;
 -- ============================================================
-\echo '== PASUL 4: RULE audit_logs_no_update (re)asigurat + verificare'
+\echo '== PASUL 4: RULE-urile audit_logs (re)asigurate dacă lipsesc + verificare'
 \if :apply
-CREATE OR REPLACE RULE audit_logs_no_update AS ON UPDATE TO public.audit_logs DO INSTEAD NOTHING;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_rules WHERE schemaname = 'public' AND tablename = 'audit_logs'
+                 AND rulename = 'audit_logs_no_update' AND definition ILIKE '%DO INSTEAD NOTHING%') THEN
+    RAISE WARNING 'audit_logs_no_update lipsea — recreat';
+    CREATE OR REPLACE RULE audit_logs_no_update AS ON UPDATE TO public.audit_logs DO INSTEAD NOTHING;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_rules WHERE schemaname = 'public' AND tablename = 'audit_logs'
+                 AND rulename = 'audit_logs_no_delete' AND definition ILIKE '%DO INSTEAD NOTHING%') THEN
+    RAISE WARNING 'audit_logs_no_delete lipsea — recreat';
+    CREATE OR REPLACE RULE audit_logs_no_delete AS ON DELETE TO public.audit_logs DO INSTEAD NOTHING;
+  END IF;
+END $$;
 \endif
 
 DO $$
@@ -281,7 +289,6 @@ SELECT table_name, count(*) AS rows_still_with_keys
 FROM public.audit_logs
 WHERE old_values ?| ARRAY['pin', 'password_hash', 'public_sign_token']
    OR new_values ?| ARRAY['pin', 'password_hash', 'public_sign_token']
-   OR changed_fields && ARRAY['pin', 'password_hash', 'public_sign_token']
 GROUP BY table_name
 ORDER BY table_name;
 
