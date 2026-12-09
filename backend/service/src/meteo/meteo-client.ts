@@ -9,11 +9,26 @@ import {
   type MeteoModelDef,
 } from './meteo.constants';
 import { Limiter } from './weather/limiter';
+import { withDeadline } from '../auth/jwks-fetch';
 
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Background status requests (farm cells for alerts, ERA5 archive pulls) — larger payloads. */
 const BACKGROUND_STATUS_TIMEOUT_MS = 45_000;
 const MAX_CONCURRENT = 2;
+/**
+ * Longest a BACKGROUND request waits for one of the MAX_CONCURRENT slots. It
+ * must be generous (an ingest pass legitimately queues many cells behind two
+ * slots, and a 30-year archive pull holds one for up to 45 s), so it is a
+ * backstop against a slot that is never handed back, not a latency target.
+ */
+const BACKGROUND_QUEUE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * Hard stop on top of every request's own AbortSignal. The signal should end a
+ * stalled fetch; this timer is owned by us and settles the call even if a fetch
+ * ignores its signal (the failure mode that wedged JWKS downloads), so a stuck
+ * request can neither hold a slot nor stay in the shared in-flight map forever.
+ */
+const HARD_DEADLINE_SLACK_MS = 5_000;
 const META_BASE = 'https://openmeteo.s3.amazonaws.com/data';
 /** Interactive (user-facing) lane: own pool, short timeout that also covers the queue wait. */
 const INTERACTIVE_CONCURRENT = 3;
@@ -66,6 +81,9 @@ export function meteoPublicApiAllowed(): boolean {
   return process.env.METEO_ALLOW_PUBLIC_API === 'true';
 }
 
+/** The POC-mode notice is the same on every restart — say it once per process, not per URL. */
+let pocModeNoticeLogged = false;
+
 export interface RunMeta {
   initMs: number;
   availableMs: number;
@@ -95,8 +113,8 @@ export class MeteoClient {
   private readonly archiveBaseUrl: string | null;
   /** True when OPEN_METEO_BASE_URL is the public API (POC mode). */
   private usesPublicApi = false;
-  private active = 0;
-  private readonly waiters: Array<() => void> = [];
+  /** Background lane (jobs, cache refresh): MAX_CONCURRENT slots, abortable waits. */
+  private readonly background = new Limiter(MAX_CONCURRENT);
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly interactive = new Limiter(INTERACTIVE_CONCURRENT);
   private readonly inFlightStatus = new Map<string, Promise<JsonStatus<unknown>>>();
@@ -136,10 +154,13 @@ export class MeteoClient {
       const host = new URL(value).hostname.toLowerCase();
       if (host === FORBIDDEN_HOST_SUFFIX || host.endsWith(`.${FORBIDDEN_HOST_SUFFIX}`)) {
         if (meteoPublicApiAllowed()) {
-          this.winston.warn(
-            'Meteo POC mode: using the PUBLIC Open-Meteo API (non-commercial terms, ~10k calls/day). Switch to the self-hosted instance before production use.',
-            { context: 'MeteoClient', host, env: envName },
-          );
+          if (!pocModeNoticeLogged) {
+            pocModeNoticeLogged = true;
+            this.winston.warn(
+              'Meteo POC mode: using the PUBLIC Open-Meteo API (non-commercial terms, ~10k calls/day). Switch to the self-hosted instance before production use.',
+              { context: 'MeteoClient', apiHost: host, env: envName },
+            );
+          }
           return { url: value.replace(/\/+$/, ''), isPublic: true };
         }
         // Logged once (constructor runs once per process).
@@ -158,36 +179,30 @@ export class MeteoClient {
     }
   }
 
-  private async acquire(): Promise<void> {
-    if (this.active < MAX_CONCURRENT) {
-      this.active++;
-      return;
-    }
-    await new Promise<void>((resolve) => this.waiters.push(resolve));
-  }
-
-  private release(): void {
-    const next = this.waiters.shift();
-    if (next) next();
-    else this.active--;
-  }
-
   /** Concurrency-limited, in-flight-deduplicated JSON GET. */
   private getJson<T>(url: string): Promise<T | null> {
     const existing = this.inFlight.get(url);
     if (existing) return existing as Promise<T | null>;
     const p = (async (): Promise<T | null> => {
-      await this.acquire();
+      let acquired = false;
       try {
-        const res = await fetch(url, {
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          headers: { Accept: 'application/json' },
-        });
-        if (!res.ok) {
-          this.winston.warn(`Meteo fetch HTTP ${res.status}`, { context: 'MeteoClient', url });
-          return null;
-        }
-        return (await res.json()) as T;
+        await this.background.acquire(AbortSignal.timeout(BACKGROUND_QUEUE_TIMEOUT_MS));
+        acquired = true;
+        return await withDeadline(
+          (async (): Promise<T | null> => {
+            const res = await fetch(url, {
+              signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+              headers: { Accept: 'application/json' },
+            });
+            if (!res.ok) {
+              this.winston.warn(`Meteo fetch HTTP ${res.status}`, { context: 'MeteoClient', url });
+              return null;
+            }
+            return (await res.json()) as T;
+          })(),
+          REQUEST_TIMEOUT_MS + HARD_DEADLINE_SLACK_MS,
+          'Meteo fetch',
+        );
       } catch (err) {
         this.winston.warn('Meteo fetch failed', {
           context: 'MeteoClient',
@@ -196,7 +211,7 @@ export class MeteoClient {
         });
         return null;
       } finally {
-        this.release();
+        if (acquired) this.background.release();
       }
     })().finally(() => {
       this.inFlight.delete(url);
@@ -216,23 +231,41 @@ export class MeteoClient {
     if (existing) return existing as Promise<JsonStatus<T>>;
     const p = (async (): Promise<JsonStatus<T>> => {
       // Interactive: the deadline covers the queue wait (a user is waiting).
-      // Background: the shared ingest pool's wait is not abortable, so the
-      // deadline starts only once a slot is held — a long queue must not
-      // expire a request (e.g. the 30-year archive pull) before it is sent.
+      // Background: the request's own deadline starts only once a slot is held —
+      // a long queue must not expire a request (e.g. the 30-year archive pull)
+      // before it is sent. The queue wait itself is bounded separately
+      // (BACKGROUND_QUEUE_TIMEOUT_MS), so a slot that is never handed back can no
+      // longer park every later caller forever.
       let signal: AbortSignal | null =
         lane === 'interactive' ? AbortSignal.timeout(INTERACTIVE_TIMEOUT_MS) : null;
       let acquired = false;
       try {
         if (lane === 'interactive') await this.interactive.acquire(signal as AbortSignal);
-        else await this.acquire();
+        else await this.background.acquire(AbortSignal.timeout(BACKGROUND_QUEUE_TIMEOUT_MS));
         acquired = true;
         signal ??= AbortSignal.timeout(BACKGROUND_STATUS_TIMEOUT_MS);
-        const res = await fetch(url, { signal, headers: { Accept: 'application/json' } });
-        if (!res.ok) {
-          this.winston.warn(`Meteo fetch HTTP ${res.status}`, { context: 'MeteoClient', url, lane });
-          return { status: res.status, body: null };
-        }
-        return { status: res.status, body: (await res.json()) as T };
+        const budgetMs =
+          lane === 'interactive' ? INTERACTIVE_TIMEOUT_MS : BACKGROUND_STATUS_TIMEOUT_MS;
+        const callSignal = signal;
+        return await withDeadline(
+          (async (): Promise<JsonStatus<T>> => {
+            const res = await fetch(url, {
+              signal: callSignal,
+              headers: { Accept: 'application/json' },
+            });
+            if (!res.ok) {
+              this.winston.warn(`Meteo fetch HTTP ${res.status}`, {
+                context: 'MeteoClient',
+                url,
+                lane,
+              });
+              return { status: res.status, body: null };
+            }
+            return { status: res.status, body: (await res.json()) as T };
+          })(),
+          budgetMs + HARD_DEADLINE_SLACK_MS,
+          'Meteo fetch',
+        );
       } catch (err) {
         this.winston.warn('Meteo fetch failed', {
           context: 'MeteoClient',
@@ -244,7 +277,7 @@ export class MeteoClient {
       } finally {
         if (acquired) {
           if (lane === 'interactive') this.interactive.release();
-          else this.release();
+          else this.background.release();
         }
       }
     })().finally(() => {
@@ -357,7 +390,9 @@ export class MeteoClient {
       t2m: col('temperature_2m'),
       // NWP 2 m RH occasionally reads a little above 100 % in fog/saturation;
       // the domain engine rejects any RH outside 0..1, so clamp at the edge.
-      rh: col('relative_humidity_2m', 0.01).map((v) => (v === null ? null : Math.min(1, Math.max(0, v)))),
+      rh: col('relative_humidity_2m', 0.01).map((v) =>
+        v === null ? null : Math.min(1, Math.max(0, v)),
+      ),
       td: col('dew_point_2m'),
       wind: col('wind_speed_10m'),
       rs: col('shortwave_radiation'),
