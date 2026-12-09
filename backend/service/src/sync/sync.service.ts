@@ -267,6 +267,33 @@ const FIELD_ROLE_INSERT_TABLES = new Set(['bale_productions', 'fuel_logs', 'cons
 export const SYNC_FORBIDDEN_CODE = 'SYNC_FORBIDDEN_FOR_ROLE';
 
 /**
+ * Stable marker for a mutation the DATABASE refused on its content — a value that
+ * can never be accepted however often it is retried: a CHECK constraint (23514, e.g.
+ * the quantity caps of migration 00106) or a number that overflows its NUMERIC
+ * column (22003). Same text as mobile's `TERMINAL_REJECTION_ERROR`, which its
+ * `requeueTransientFailed` already excludes, so the phone parks the row as failed
+ * instead of re-sending it forever.
+ */
+export const SYNC_TERMINAL_REJECTION_CODE = 'TERMINAL_REJECTION';
+const TERMINAL_PG_CODES: Record<string, string> = {
+  '23514': 'check_violation',
+  '22003': 'numeric_value_out_of_range',
+};
+
+/** The Postgres SQLSTATE of a driver error (postgres.js `code`), if any. */
+function pgErrorInfo(err: unknown): { code?: string; constraint?: string } {
+  const e = err as { code?: unknown; constraint_name?: unknown; cause?: unknown } | null;
+  const src =
+    e && typeof e.code === 'string'
+      ? e
+      : (e?.cause as { code?: unknown; constraint_name?: unknown } | undefined);
+  return {
+    code: typeof src?.code === 'string' ? src.code : undefined,
+    constraint: typeof src?.constraint_name === 'string' ? src.constraint_name : undefined,
+  };
+}
+
+/**
  * Mutations accepted per push. The phone sends at most 100 (`dequeue(100)`); the
  * body schema had no `.max()`, so one request could queue unbounded sequential
  * work (each mutation is several round trips) on a replica with 8 connections.
@@ -691,9 +718,14 @@ export class SyncService {
       try {
         results.push(await this.applyMutation(mutation, orgId, callerId, callerRole));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const pg = pgErrorInfo(err);
+        const terminal = pg.code ? TERMINAL_PG_CODES[pg.code] : undefined;
+        const message = terminal
+          ? `${SYNC_TERMINAL_REJECTION_CODE}: ${terminal}${pg.constraint ? ` (${pg.constraint})` : ''}`
+          : raw;
         this.logger.warn(
-          `push mutation failed: table=${mutation.table} record=${mutation.recordId} ${message}`,
+          `push mutation failed: table=${mutation.table} record=${mutation.recordId} ${terminal ? `${message} — ${raw}` : message}`,
         );
         results.push({
           table: mutation.table,
