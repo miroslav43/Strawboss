@@ -280,9 +280,10 @@ export class ProfileService {
     currentPassword: string,
     newPassword: string,
   ): Promise<void> {
-    // Before any lookup or Auth call: a user who has used up their wrong-
-    // credential allowance gets a 429 that costs nothing.
-    await this.credentialThrottle.assertAllowed(userId);
+    // Before any lookup or Auth call, RESERVE one attempt atomically: a user who
+    // has used up the window's allowance gets a 429 that costs nothing, and
+    // parallel guesses cannot all slip in under the limit before any is counted.
+    await this.credentialThrottle.reserveAttempt(userId);
 
     const emailRows = (await this.drizzleProvider.db.execute(sql`
       SELECT email FROM users WHERE id = ${userId}::uuid AND deleted_at IS NULL LIMIT 1
@@ -296,7 +297,7 @@ export class ProfileService {
     const currentAuthPassword =
       mode === 'pin' ? pinToAuthPassword(currentPassword) : currentPassword;
     if (!(await this.verifyAuthPassword(email, currentAuthPassword))) {
-      await this.credentialThrottle.recordFailure(userId);
+      // The attempt was already counted by reserveAttempt().
       throw new BadRequestException({
         error: 'Bad Request',
         code: 'CURRENT_PASSWORD_INCORRECT',
