@@ -31,7 +31,9 @@ cmd_fleet__tailscale__sync() {
     warn "No tailscale data parsed (no peers?)."
     return 0
   fi
-  printf '%s' "$sql" | psql "$DATABASE_URL" -X -q
+  # tailscale-sync.mjs emits ONE atomic UPDATE (N03); ON_ERROR_STOP makes a failed
+  # statement a non-zero exit instead of a silent "synced".
+  printf '%s' "$sql" | psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1
   success "Tailscale status synced to devices table."
 }
 

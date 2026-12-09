@@ -24,22 +24,13 @@ cmd_setup() {
     # shellcheck disable=SC1091
     source "$STRAWBOSS_ROOT/.env"
     if [ -n "${DATABASE_URL:-}" ]; then
+      # Ledger-based runner (scripts/05-db.sh). On an already-migrated database the ledger
+      # is empty until `db:baseline` runs; the runner then REFUSES instead of re-applying
+      # every file, and setup carries on (it must never abort over migrations).
       info "Applying database migrations..."
-      for migration in "$STRAWBOSS_ROOT"/supabase/migrations/*.sql; do
-        local filename
-        filename="$(basename "$migration")"
-        printf "    %-45s" "$filename"
-        local output
-        if output=$(psql "$DATABASE_URL" --single-transaction -f "$migration" 2>&1); then
-          echo -e "${GREEN}ok${NC}"
-        elif echo "$output" | grep -qi "already exists\|duplicate"; then
-          echo -e "${YELLOW}skip${NC}"
-        else
-          echo -e "${RED}FAIL${NC}"
-          echo "      $output" | head -3
-        fi
-      done
-      success "Migrations applied."
+      if ! _db_migrate_all; then
+        warn "Migrations were NOT applied — see above. Existing DB? Run: ./strawboss.sh db:baseline <number>"
+      fi
     else
       warn "DATABASE_URL not set — skipping migrations."
     fi
@@ -69,15 +60,16 @@ cmd_dev() {
   pnpm --filter @strawboss/backend --filter @strawboss/admin-web dev
 }
 
-# @cmd prod "Build + rolling-deploy production (Swarm app tier + shared nginx)"
+# @cmd prod "Build + rolling-deploy production (Swarm + shared nginx). Refuses a dirty git tree unless --allow-dirty"
 cmd_prod() {
   header "Starting Production (Docker Swarm)"
   require_cmd docker
 
   # Health-gated rolling deploy of the app tier (backend ×2, admin, redis).
-  # cmd_stack__deploy handles: load/validate env, ensure swarm + overlay + nginx
-  # attachment, volume perms, build tagged images, and `docker stack deploy`.
-  cmd_stack__deploy
+  # cmd_stack__deploy handles: load/validate env, git-clean guard, ensure swarm + overlay
+  # + nginx attachment, volume perms, build tagged images, `docker stack deploy`, and
+  # re-tagging :latest once the rollout has converged. Flags (--allow-dirty) pass through.
+  cmd_stack__deploy "$@"
 
   # Only (re)create the shared edge if it's NOT already running. Recreating a live
   # nginx briefly blips EVERY domain on this VM, and a normal deploy must never do

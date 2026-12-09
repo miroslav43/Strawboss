@@ -65,14 +65,24 @@ cmd_typecheck() {
   require_cmd pnpm
 
   local failed=0
+  # Output used to be thrown away (`&>/dev/null`): a failing check printed only "FAIL"
+  # and you had to re-run it by hand to see why (F130). Now the compiler output is shown
+  # on failure (last 60 lines; the full command is printed so you can re-run it).
+  # NOTE: packages resolve each other through their built dist/ (package.json main/types),
+  # so a stale dist can hide or fake errors — run `./strawboss.sh build packages` first
+  # when you changed packages/*.
   _run_check() {
-    local name="$1" filter="$2"
+    local name="$1" filter="$2" out rc=0 total
     printf "  ${ARROW}  %-20s" "$name"
-    if pnpm --filter "$filter" typecheck &>/dev/null; then
+    out="$(pnpm --filter "$filter" typecheck 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
       echo -e "${GREEN}pass${NC}"
     else
       echo -e "${RED}FAIL${NC}"
       failed=1
+      total="$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+      printf '%s\n' "$out" | tail -n 60 | sed 's/^/      /'
+      [ "$total" -le 60 ] || echo "      ... (${total} lines; showing the last 60 — full: pnpm --filter $filter typecheck)"
     fi
   }
 
@@ -89,7 +99,18 @@ cmd_typecheck() {
       echo ""
       ;;
     *)
-      pnpm --filter "@strawboss/$target" typecheck
+      # pnpm exits 0 when --filter matches NOTHING ("No projects matched"), which used to
+      # end in a false "All typechecks passed" for a mistyped target (e.g. `admin`, not
+      # `admin-web`). Treat that as an error.
+      local single_out single_rc=0
+      single_out="$(pnpm --filter "@strawboss/$target" typecheck 2>&1)" || single_rc=$?
+      printf '%s\n' "$single_out"
+      if [ "$single_rc" -ne 0 ]; then
+        failed=1
+      elif printf '%s' "$single_out" | grep -qi "no projects matched"; then
+        error "No package '@strawboss/$target'. Targets: types validation ui-tokens domain api backend admin-web mobile"
+        failed=1
+      fi
       ;;
   esac
 
