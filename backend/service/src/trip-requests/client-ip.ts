@@ -13,6 +13,11 @@ export interface IpRequestLike {
   headers?: Record<string, unknown>;
 }
 
+// Kept next to its only consumers (the public-portal PIN/token throttles) on
+// purpose: `common/` is shared with the central trust-proxy / rate-limit work, and
+// a second helper there would be a duplicate to reconcile. If that work lands a
+// single canonical client-IP derivation, delete this file and import that one.
+
 /**
  * The caller's IP, as seen behind nginx.
  *

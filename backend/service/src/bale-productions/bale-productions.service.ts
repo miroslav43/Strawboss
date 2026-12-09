@@ -273,10 +273,15 @@ export class BaleProductionsService {
    * showed an error, the operator pressed the button again, and the unconditional
    * INSERT doubled the day's production. The one-per-assignment key is stored in
    * `farmtrack_session_id` (free TEXT, otherwise only written by the FarmTrack
-   * stub) as `parcel-confirm:<assignmentId>`, and the INSERT is a single
-   * `... WHERE NOT EXISTS` statement, so two concurrent retries also produce one
-   * row. Soft-deleted rows still count as "already recorded": an admin who removed
-   * the entry must not see it resurrected by a late retry.
+   * stub) as `parcel-confirm:<assignmentId>`. The INSERT is `... WHERE NOT EXISTS`,
+   * but that alone is NOT race-safe: under READ COMMITTED, with no unique index on
+   * the key, two concurrent retries both see "missing" and both insert. So the
+   * check-and-insert runs in one transaction behind a per-assignment advisory lock
+   * (`pg_advisory_xact_lock`), which makes the second retry wait, then see the
+   * first one's row and insert nothing. (A partial unique index on the key would
+   * enforce it in the schema too — a migration, i.e. a DB-package change; the lock
+   * is enough on its own.) Soft-deleted rows still count as "already recorded":
+   * an admin who removed the entry must not see it resurrected by a late retry.
    *
    * Operators are usually linked to the MACHINE (`users.assigned_machine_id`), not
    * the daily task, hence the fallback to the machine's operator when the task has
@@ -288,7 +293,9 @@ export class BaleProductionsService {
   async recordParcelConfirmProduction(assignmentId: string, baleCount: number): Promise<boolean> {
     if (!Number.isFinite(baleCount) || baleCount <= 0) return false;
     const key = `parcel-confirm:${assignmentId}`;
-    const rows = (await this.drizzleProvider.db.execute(sql`
+    const rows = await this.drizzleProvider.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+      return (await tx.execute(sql`
       INSERT INTO bale_productions
         (parcel_id, baler_id, operator_id, production_date, bale_count, end_time,
          organization_id, farmtrack_session_id)
@@ -320,6 +327,7 @@ export class BaleProductionsService {
         )
       RETURNING id
     `)) as unknown as { id: string }[];
+    });
     return rows.length > 0;
   }
 

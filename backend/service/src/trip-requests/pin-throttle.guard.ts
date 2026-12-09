@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { PinThrottleService } from './pin-throttle.service';
-import { clientIpFromRequest } from '../common/client-ip';
+import { clientIpFromRequest } from './client-ip';
 
 /**
  * Applied to the public beneficiary PIN routes (verify + submit). Rejects with 429

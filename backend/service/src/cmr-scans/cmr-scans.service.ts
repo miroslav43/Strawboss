@@ -149,11 +149,19 @@ export class CmrScansService {
     return row;
   }
 
-  /** Mobile: the loader posts the PDF it built on-device, addressed by trip. */
+  /**
+   * Mobile: the loader posts the PDF it built on-device, addressed by trip.
+   *
+   * Deliberately `attachScan`, NOT `attachWithHooks`: this route is open to
+   * `loader_operator`, and a delivery-kind upload here must only FILE the document.
+   * Completing an auxiliary trip (loaded -> completed, F43) is an office decision
+   * made through `uploadForRequest` (admin/dispatcher, and the transporter form),
+   * not something a field role can trigger by hand-crafting `?kind=delivery`.
+   */
   async uploadForTrip(orgId: string, tripId: string, input: SaveCmrScanInput, kind: CmrScanKind) {
     const target = await this.resolveTargetFromTrip(orgId, tripId);
     const saved = await this.saveFile(input, kind);
-    return this.attachWithHooks(orgId, target, saved, {
+    return this.attachScan(orgId, target, saved, {
       kind,
       source: input.source,
       pageCount: input.pageCount,

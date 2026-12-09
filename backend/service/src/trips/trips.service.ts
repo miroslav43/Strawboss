@@ -66,6 +66,7 @@ import { isFeatureEnabled } from '@strawboss/types';
 import type { Locale } from '@strawboss/types';
 import { FeaturesService } from '../features/features.service';
 import { tServer } from '../common';
+import { withDeadline } from '../auth/jwks-fetch';
 
 /**
  * A bare calendar day, as an <input type="date"> sends it. Mobile instead sends
@@ -108,8 +109,21 @@ const BOOT_BACKFILL_DAYS = clampInt(
  * could still upload "proof of delivery" months later. 30 days comfortably
  * outlasts the longest real haul + paperwork delay; override with
  * CMR_LINK_TTL_DAYS (1..365).
+ *
+ * DEPLOY NOTE: the TTL also applies to links ALREADY sent. An aux trip loaded on
+ * day D has a dead link from D + TTL (GET -> 404 "Link invalid sau expirat"), so
+ * if a backlog of old open links matters at deploy time, raise CMR_LINK_TTL_DAYS
+ * for the rollout; the admin can always close such a trip by uploading the
+ * delivery CMR from the requests page.
  */
 const CMR_LINK_TTL_DAYS = clampInt(Number(process.env.CMR_LINK_TTL_DAYS), 30, 365, 1);
+
+/**
+ * Upper bound on how long a state transition waits for the CMR job to be queued
+ * (F08). The transition has already committed by then; the document is
+ * regenerable, so a slow Redis must never stall the response.
+ */
+const CMR_ENQUEUE_DEADLINE_MS = 2_000;
 
 /** `t` must be the alias of `trips`. Fresh = loaded less than the TTL ago. */
 const LINK_FRESH_SQL = sql`COALESCE(t.loading_completed_at, t.created_at) > NOW() - (${CMR_LINK_TTL_DAYS}::int * INTERVAL '1 day')`;
@@ -811,10 +825,22 @@ export class TripsService implements OnModuleInit {
    * 500; the phone then retried a transition the server had performed, and the
    * trip sat in an ambiguous state (F08). The document is regenerable on demand,
    * so a failed enqueue is a warning, never a failed request.
+   *
+   * A rejection is not the only way Redis being down shows up: BullMQ's queue
+   * connection keeps commands in ioredis's offline queue and retries with backoff,
+   * so `add()` can sit pending for minutes instead of rejecting — and the request
+   * (already committed) would hang until the phone gave up. The enqueue is
+   * therefore raced against a short deadline (`withDeadline` does not cancel the
+   * add; if Redis comes back the job is still queued and simply renders the
+   * document from the trip's current data, which is harmless).
    */
   private async enqueueCmr(tripId: string, orgId: string | null, stage: 1 | 2): Promise<void> {
     try {
-      await this.cmrQueue.add('generate', { tripId, orgId, stage });
+      await withDeadline(
+        this.cmrQueue.add('generate', { tripId, orgId, stage }),
+        CMR_ENQUEUE_DEADLINE_MS,
+        'CMR enqueue',
+      );
     } catch (err) {
       this.winston.warn('CMR enqueue failed (transition already committed)', {
         context: 'TripsService',
@@ -1009,18 +1035,49 @@ export class TripsService implements OnModuleInit {
     const result = await this.drizzleProvider.db.transaction(async (tx) => {
       // Find an open trip for this truck today (FOR UPDATE to serialize
       // concurrent loader scans of the same truck).
-      const openRows = (await tx.execute(
-        sql`SELECT id, status, source_parcel_id
-            FROM trips
-            WHERE truck_id = ${dto.truckId}
-              AND deleted_at IS NULL
-              AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status)
-              AND ${romaniaDaySql(sql`created_at`)} = ${ROMANIA_TODAY_SQL}
-              ${orgId !== null ? sql`AND organization_id = ${orgId}::uuid` : sql``}
-            ORDER BY created_at DESC
+      //
+      // F42: the open trip is the one PLANNED for today, not the one CREATED today.
+      // autoUpsertFromTruckTask mints the `planned` trip the moment the dispatcher
+      // wires the task up — typically the evening before — so its created_at is
+      // yesterday. Matching on created_at missed it, registerLoad minted a second
+      // trip, and the `UPDATE task_assignments ... AND trip_id IS NULL` below then
+      // matched nothing (the task already points at the first trip): the driver
+      // ended up with a stale `planned` trip AND a fresh `loaded` one. So look the
+      // trip up through today's task (assignment_date is the Romania calendar day
+      // the admin picked) first, in sequence order — the same order the
+      // destination lookup below uses. Lock order is unchanged: the trip row only.
+      let openRows = (await tx.execute(
+        sql`SELECT t.id, t.status, t.source_parcel_id
+            FROM task_assignments ta
+            JOIN trips t ON t.id = ta.trip_id
+            WHERE ta.machine_id = ${dto.truckId}
+              AND ta.assignment_date = ${ROMANIA_TODAY_SQL}
+              AND ta.deleted_at IS NULL
+              AND t.deleted_at IS NULL
+              AND t.status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status)
+              ${orgId !== null ? sql`AND t.organization_id = ${orgId}::uuid` : sql``}
+            ORDER BY ta.sequence_order ASC, t.created_at DESC
             LIMIT 1
-            FOR UPDATE`,
+            FOR UPDATE OF t`,
       )) as unknown as { id: string; status: TripStatus; source_parcel_id: string | null }[];
+
+      if (!openRows[0]) {
+        // No task-linked trip (a truck scanned with no plan, or a trip whose task
+        // link was never written): fall back to a trip created today in the
+        // operational timezone, as before.
+        openRows = (await tx.execute(
+          sql`SELECT id, status, source_parcel_id
+              FROM trips
+              WHERE truck_id = ${dto.truckId}
+                AND deleted_at IS NULL
+                AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status)
+                AND ${romaniaDaySql(sql`created_at`)} = ${ROMANIA_TODAY_SQL}
+                ${orgId !== null ? sql`AND organization_id = ${orgId}::uuid` : sql``}
+              ORDER BY created_at DESC
+              LIMIT 1
+              FOR UPDATE`,
+        )) as unknown as { id: string; status: TripStatus; source_parcel_id: string | null }[];
+      }
 
       let tripId: string;
       let created = false;
@@ -1569,13 +1626,7 @@ export class TripsService implements OnModuleInit {
     }
 
     // Stage-1 CMR (loading part) — auxiliary trips never depart(), so queue here.
-    await this.cmrQueue.add('generate', { tripId, orgId, stage: 1 }).catch((err) =>
-      this.winston.warn('applyAuxiliaryLoadedSideEffects: CMR enqueue failed', {
-        context: 'TripsService',
-        tripId,
-        err: err instanceof Error ? { message: err.message } : err,
-      }),
-    );
+    await this.enqueueCmr(tripId, orgId, 1);
 
     // SMS the external driver a one-time link to upload the arrival CMR.
     const driverPhone = row.external_driver_phone;
@@ -1927,48 +1978,6 @@ export class TripsService implements OnModuleInit {
       throw new NotFoundException('Cursa nu are încă un link de sosire (încărcarea nu e finalizată).');
     }
     return { ...row, public_sign_token: row.public_sign_token };
-  }
-
-  /**
-   * F43: aux trips parked in `loaded` for more than `days` — the driver never
-   * uploaded the arrival CMR and nobody closed the trip. Feeds an alert / the
-   * admin to-do list (wiring lives with the alerts module). Bounded + org-scoped.
-   */
-  async findStaleAuxLoaded(
-    orgId: string,
-    days = 7,
-  ): Promise<
-    {
-      id: string;
-      tripNumber: string | null;
-      loadedAt: string;
-      externalDriverName: string | null;
-      tripRequestId: string | null;
-    }[]
-  > {
-    const safeDays = clampInt(days, 7, 365, 1);
-    const rows = await this.drizzleProvider.db.execute(
-      sql`SELECT t.id, t.trip_number AS "tripNumber",
-                 COALESCE(t.loading_completed_at, t.created_at) AS "loadedAt",
-                 t.external_driver_name AS "externalDriverName",
-                 t.trip_request_id AS "tripRequestId"
-          FROM trips t
-          WHERE t.organization_id = ${orgId}::uuid
-            AND t.is_auxiliary = true
-            AND t.status = ${TripStatus.loaded}::trip_status
-            AND t.deleted_at IS NULL
-            AND COALESCE(t.loading_completed_at, t.created_at)
-                < NOW() - (${safeDays}::int * INTERVAL '1 day')
-          ORDER BY COALESCE(t.loading_completed_at, t.created_at) ASC
-          LIMIT 200`,
-    );
-    return rows as unknown as {
-      id: string;
-      tripNumber: string | null;
-      loadedAt: string;
-      externalDriverName: string | null;
-      tripRequestId: string | null;
-    }[];
   }
 
   /** Org slug for building public driver links; null if not resolvable. */
@@ -4254,13 +4263,7 @@ export class TripsService implements OnModuleInit {
     // its three loads. The escape hatch for a genuine mistake is explicit and
     // audited — force-status with a reason.
     if (isAuxiliary && from !== TripStatus.planned && from !== TripStatus.cancelled) {
-      throw new ConflictException({
-        statusCode: 409,
-        error: 'Conflict',
-        message: `Cursa auxiliară cu status "${from}" nu poate fi de-planificată. Dacă e o greșeală, folosiți "force-status" cu un motiv.`,
-        code: 'AUX_TRIP_NOT_UNPLANNABLE',
-        details: { currentStatus: from },
-      });
+      throw this.auxNotUnplannable(from);
     }
 
     if (userRole !== 'admin') {
@@ -4280,13 +4283,44 @@ export class TripsService implements OnModuleInit {
     // every other mutation in this file.
     const orgFilter = orgId !== null ? sql` AND organization_id = ${orgId}::uuid` : sql``;
 
+    // F44 (TOCTOU): the two status gates above read `from` BEFORE the write. A
+    // loader's registerLoad can commit planned -> loaded in between (it takes the
+    // row lock, we don't), and an unguarded UPDATE would then un-plan a trip that
+    // already carries bales — and the F45 cascade below would soft-delete the
+    // loads that were just registered. Re-assert the same rules in the UPDATE's
+    // own predicate so check and write are one atomic statement.
+    const statusGuard = sql` AND (is_auxiliary = false OR status IN (${TripStatus.planned}::trip_status, ${TripStatus.cancelled}::trip_status))`;
+    const roleGuard =
+      userRole !== 'admin'
+        ? sql` AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status, ${TripStatus.loaded}::trip_status, ${TripStatus.cancelled}::trip_status)`
+        : sql``;
+
     const result = await this.drizzleProvider.db.transaction(async (tx) => {
       const deleted = await tx.execute(
         sql`UPDATE trips SET deleted_at = NOW(), updated_at = NOW()
-             WHERE id = ${id} AND deleted_at IS NULL${orgFilter}
+             WHERE id = ${id} AND deleted_at IS NULL${orgFilter}${statusGuard}${roleGuard}
          RETURNING id`,
       );
-      if (!(deleted as unknown as unknown[]).length) return deleted;
+      if (!(deleted as unknown as unknown[]).length) {
+        // 0 rows: either the trip was deleted concurrently (idempotent no-op, as
+        // before) or the guard refused it because the status moved on since the
+        // read. Tell the two apart — and in the second case touch NOTHING (no
+        // loads, no task, no request), the caller gets the same refusal the
+        // pre-check would have given.
+        const live = (await tx.execute(
+          sql`SELECT status FROM trips
+               WHERE id = ${id} AND deleted_at IS NULL${orgFilter}
+               LIMIT 1`,
+        )) as unknown as { status: TripStatus }[];
+        if (live.length) {
+          const now = live[0].status;
+          if (isAuxiliary) throw this.auxNotUnplannable(now);
+          throw new BadRequestException(
+            `Tripul cu status "${now}" nu poate fi șters. Anulați-l mai întâi.`,
+          );
+        }
+        return deleted;
+      }
 
       // F45: the trip's loads die with it. They used to stay live, so the stock
       // gate (parcelBaleTally: SUM(bale_loads) with no join on trips) kept
@@ -4319,6 +4353,17 @@ export class TripsService implements OnModuleInit {
 
     this.logTripFlow(id, isAuxiliary ? 'DELETE_AUX_UNPLAN' : 'DELETE', from, 'deleted');
     return result;
+  }
+
+  /** 409 for an aux trip that has physically moved on and so cannot be un-planned. */
+  private auxNotUnplannable(currentStatus: string): ConflictException {
+    return new ConflictException({
+      statusCode: 409,
+      error: 'Conflict',
+      message: `Cursa auxiliară cu status "${currentStatus}" nu poate fi de-planificată. Dacă e o greșeală, folosiți "force-status" cu un motiv.`,
+      code: 'AUX_TRIP_NOT_UNPLANNABLE',
+      details: { currentStatus },
+    });
   }
 
   /**

@@ -11,7 +11,7 @@ import {
 import { BeneficiaryRecordsService } from './beneficiary-records.service';
 import { BeneficiaryPinVerifier } from './beneficiary-pin.verifier';
 import { PinThrottleGuard } from './pin-throttle.guard';
-import { ClientIpContextInterceptor } from '../common/client-ip';
+import { ClientIpContextInterceptor } from './client-ip';
 import { Public } from '../auth';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
 import {
