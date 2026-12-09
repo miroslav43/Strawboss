@@ -10,12 +10,20 @@ import { todayInRomania } from '../common/date';
 import { tServer } from '../common';
 import { isFeatureEnabled } from '@strawboss/types';
 import { FeaturesService } from '../features/features.service';
+import { withDeadline } from '../auth/jwks-fetch';
 
 /** Parses an env override, falling back when unset/non-numeric — but keeps an explicit `0`. */
 function envNumber(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
   return Number.isFinite(n) ? n : fallback;
 }
+
+/**
+ * A push provider that stops answering must not stall the whole geofence pass:
+ * every push below is awaited inside the per-assignment loop, so one hung Expo
+ * request would otherwise hold up every machine after it (and the job's slot).
+ */
+const PUSH_DEADLINE_MS = 10_000;
 
 // GPS-tolerance geofence detection. Phone GPS drifts 5–20 m and operators work
 // at field edges, so exact ST_Contains misses "I'm on the field" constantly
@@ -79,6 +87,24 @@ export class GeofenceService {
   ) {}
 
   /**
+   * Awaits one push with a hard deadline and never throws: a failed or hung push is
+   * logged and the geofence pass carries on (the enter/exit row is already recorded
+   * — a push is a courtesy on top of it). Returns whether the push completed.
+   */
+  private async pushBounded(label: string, work: Promise<unknown>): Promise<boolean> {
+    try {
+      await withDeadline(work, PUSH_DEADLINE_MS, `geofence push ${label}`);
+      return true;
+    } catch (err) {
+      this.winston.warn(`geofence push failed (${label})`, {
+        context: 'GeofenceService',
+        err: err instanceof Error ? { name: err.name, message: err.message } : String(err),
+      });
+      return false;
+    }
+  }
+
+  /**
    * Main check loop: for each machine with active assignments today,
    * compare GPS position against parcel/deposit boundaries.
    */
@@ -126,7 +152,9 @@ export class GeofenceService {
     const assignments = assignmentsResult as unknown as ActiveAssignment[];
 
     if (assignments.length === 0) {
-      this.winston.log('flow', 'geofence check: no active assignments today (nothing to check)', {
+      // debug, not flow: an idle day logged this every 2 minutes (3,790 lines in 6
+      // days). The processor's started/completed lines already prove the cadence.
+      this.winston.debug('geofence check: no active assignments today (nothing to check)', {
         context: 'GeofenceService',
         date: today,
       });
@@ -429,31 +457,44 @@ export class GeofenceService {
             };
             if (assignment.machineType === 'baler') {
               // T6 enter — rich 10 s auto-confirm overlay with crop context.
-              await this.notificationsService.sendBalerFieldEntryConfirm(
-                recipientId,
-                assignment.assignmentId,
-                { ...parcelRef, cropType: assignment.cropType },
+              const entrySent = await this.pushBounded(
+                'sendBalerFieldEntryConfirm',
+                this.notificationsService.sendBalerFieldEntryConfirm(
+                  recipientId,
+                  assignment.assignmentId,
+                  { ...parcelRef, cropType: assignment.cropType },
+                ),
               );
-              this.winston.log('flow', 'geofence baler: ENTER → start-work push sent', {
-                context: 'GeofenceService',
-                machineId: assignment.machineId,
-                parcelId: assignment.parcelId,
-                assignmentId: assignment.assignmentId,
-                recipientId,
-              });
+              this.winston.log(
+                'flow',
+                `geofence baler: ENTER → start-work push ${entrySent ? 'sent' : 'FAILED'}`,
+                {
+                  context: 'GeofenceService',
+                  machineId: assignment.machineId,
+                  parcelId: assignment.parcelId,
+                  assignmentId: assignment.assignmentId,
+                  recipientId,
+                },
+              );
             } else if (assignment.machineType === 'loader') {
-              await this.notificationsService.sendFieldEntryConfirm(
-                recipientId,
-                assignment.assignmentId,
-                parcelRef,
-                'load',
+              await this.pushBounded(
+                'sendFieldEntryConfirm',
+                this.notificationsService.sendFieldEntryConfirm(
+                  recipientId,
+                  assignment.assignmentId,
+                  parcelRef,
+                  'load',
+                ),
               );
             } else if (assignment.machineType === 'truck') {
-              await this.notificationsService.sendFieldEntryConfirm(
-                recipientId,
-                assignment.assignmentId,
-                parcelRef,
-                'truck',
+              await this.pushBounded(
+                'sendFieldEntryConfirm',
+                this.notificationsService.sendFieldEntryConfirm(
+                  recipientId,
+                  assignment.assignmentId,
+                  parcelRef,
+                  'truck',
+                ),
               );
             }
           }
@@ -480,11 +521,14 @@ export class GeofenceService {
           // trip-driver fallback so it fires even when the truck task has no
           // assigned_user_id (the common case — this was the silent gap).
           if (geofenceType === 'deposit' && recipientId) {
-            await this.notificationsService.sendPush(recipientId, 'push.depositEntry', undefined, {
-              type: 'deposit_entry',
-              assignmentId: assignment.assignmentId,
-              tripId: assignment.tripId,
-            });
+            await this.pushBounded(
+              'sendPush',
+              this.notificationsService.sendPush(recipientId, 'push.depositEntry', undefined, {
+                type: 'deposit_entry',
+                assignmentId: assignment.assignmentId,
+                tripId: assignment.tripId,
+              }),
+            );
           }
 
           // Also notify the depot operator(s) assigned to this destination that a
@@ -522,22 +566,29 @@ export class GeofenceService {
             recipientId &&
             assignment.parcelId
           ) {
-            await this.notificationsService.sendBalerFieldExitProduction(
-              recipientId,
-              assignment.assignmentId,
+            const exitSent = await this.pushBounded(
+              'sendBalerFieldExitProduction',
+              this.notificationsService.sendBalerFieldExitProduction(
+                recipientId,
+                assignment.assignmentId,
+                {
+                  id: assignment.parcelId,
+                  code: assignment.parcelCode ?? assignment.parcelName ?? '—',
+                  name: assignment.parcelName,
+                },
+              ),
+            );
+            this.winston.log(
+              'flow',
+              `geofence baler: EXIT → production push ${exitSent ? 'sent' : 'FAILED'}`,
               {
-                id: assignment.parcelId,
-                code: assignment.parcelCode ?? assignment.parcelName ?? '—',
-                name: assignment.parcelName,
+                context: 'GeofenceService',
+                machineId: assignment.machineId,
+                parcelId: assignment.parcelId,
+                assignmentId: assignment.assignmentId,
+                recipientId,
               },
             );
-            this.winston.log('flow', 'geofence baler: EXIT → production push sent', {
-              context: 'GeofenceService',
-              machineId: assignment.machineId,
-              parcelId: assignment.parcelId,
-              assignmentId: assignment.assignmentId,
-              recipientId,
-            });
           } else if (geofenceType === 'parcel' && assignment.machineType === 'baler') {
             // EXIT detected but the production push was skipped — surface why.
             this.winston.log('flow', 'geofence baler: EXIT but production push SKIPPED', {
@@ -560,10 +611,13 @@ export class GeofenceService {
             assignment.parcelId &&
             assignment.status === 'in_progress'
           ) {
-            await this.notificationsService.sendLoaderFieldExitConfirm(
-              recipientId,
-              assignment.assignmentId,
-              { id: assignment.parcelId, name: assignment.parcelName },
+            await this.pushBounded(
+              'sendLoaderFieldExitConfirm',
+              this.notificationsService.sendLoaderFieldExitConfirm(
+                recipientId,
+                assignment.assignmentId,
+                { id: assignment.parcelId, name: assignment.parcelName },
+              ),
             );
           }
 
@@ -581,11 +635,14 @@ export class GeofenceService {
             assignment.tripStatus &&
             getAvailableTransitions(assignment.tripStatus as TripStatus).includes('DEPART')
           ) {
-            await this.notificationsService.sendPush(recipientId, 'push.departPrompt', undefined, {
-              type: 'depart_prompt',
-              assignmentId: assignment.assignmentId,
-              tripId: assignment.tripId,
-            });
+            await this.pushBounded(
+              'sendPush',
+              this.notificationsService.sendPush(recipientId, 'push.departPrompt', undefined, {
+                type: 'depart_prompt',
+                assignmentId: assignment.assignmentId,
+                tripId: assignment.tripId,
+              }),
+            );
           }
         }
       }
@@ -642,18 +699,21 @@ export class GeofenceService {
             const locale = await this.notificationsService.localeForUser(row.userId);
             const plate = row.truckPlate ?? tServer(locale, 'push.common.aTruck');
             const where = parcelName ?? tServer(locale, 'push.common.yourField');
-            await this.notificationsService.sendPush(
-              row.userId,
-              'push.truckArrivedAtLoader',
-              { plate, where },
-              {
-                type: 'truck_arrived_at_loader',
-                assignmentId: row.assignmentId,
-                truckMachineId,
-                truckAssignmentId,
-                truckPlate: plate,
-                parcelName,
-              },
+            await this.pushBounded(
+              'sendPush',
+              this.notificationsService.sendPush(
+                row.userId,
+                'push.truckArrivedAtLoader',
+                { plate, where },
+                {
+                  type: 'truck_arrived_at_loader',
+                  assignmentId: row.assignmentId,
+                  truckMachineId,
+                  truckAssignmentId,
+                  truckPlate: plate,
+                  parcelName,
+                },
+              ),
             );
           } catch {
             // Best-effort — one recipient's failure must not break the
@@ -721,16 +781,19 @@ export class GeofenceService {
           try {
             const locale = await this.notificationsService.localeForUser(row.userId);
             const plate = row.truckPlate ?? tServer(locale, 'push.common.aTruckCapitalized');
-            await this.notificationsService.sendPush(
-              row.userId,
-              'push.depotTruckArrived',
-              { plate },
-              {
-                type: 'depot_truck_arrived',
-                destinationId,
-                truckMachineId,
-                tripId,
-              },
+            await this.pushBounded(
+              'sendPush',
+              this.notificationsService.sendPush(
+                row.userId,
+                'push.depotTruckArrived',
+                { plate },
+                {
+                  type: 'depot_truck_arrived',
+                  destinationId,
+                  truckMachineId,
+                  tripId,
+                },
+              ),
             );
           } catch {
             // Best-effort — one recipient's failure must not break the
@@ -800,17 +863,20 @@ export class GeofenceService {
           try {
             const locale = await this.notificationsService.localeForUser(row.userId);
             const plate = row.truckPlate ?? tServer(locale, 'push.common.aTruckCapitalized');
-            await this.notificationsService.sendPush(
-              row.userId,
-              'push.depotTruckApproaching',
-              { plate, km },
-              {
-                type: 'depot_truck_approaching',
-                destinationId,
-                truckMachineId,
-                tripId,
-                distanceM,
-              },
+            await this.pushBounded(
+              'sendPush',
+              this.notificationsService.sendPush(
+                row.userId,
+                'push.depotTruckApproaching',
+                { plate, km },
+                {
+                  type: 'depot_truck_approaching',
+                  destinationId,
+                  truckMachineId,
+                  tripId,
+                  distanceM,
+                },
+              ),
             );
           } catch {
             // Best-effort — one recipient's failure must not break the
@@ -887,19 +953,22 @@ export class GeofenceService {
           try {
             const locale = await this.notificationsService.localeForUser(row.userId);
             const plate = row.truckPlate ?? tServer(locale, 'push.common.aTruck');
-            await this.notificationsService.sendPush(
-              row.userId,
-              'push.truckApproachingLoader',
-              { plate },
-              {
-                type: 'truck_approaching_loader',
-                assignmentId: row.assignmentId,
-                truckMachineId,
-                truckAssignmentId,
-                truckPlate: plate,
-                parcelName,
-                distanceM,
-              },
+            await this.pushBounded(
+              'sendPush',
+              this.notificationsService.sendPush(
+                row.userId,
+                'push.truckApproachingLoader',
+                { plate },
+                {
+                  type: 'truck_approaching_loader',
+                  assignmentId: row.assignmentId,
+                  truckMachineId,
+                  truckAssignmentId,
+                  truckPlate: plate,
+                  parcelName,
+                  distanceM,
+                },
+              ),
             );
           } catch {
             // Best-effort — one recipient's failure must not break the
