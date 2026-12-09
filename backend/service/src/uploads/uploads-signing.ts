@@ -22,14 +22,19 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 export const UPLOADS_URL_PREFIX = '/api/v1/uploads/';
 
 /**
- * Default validity window of a NEWLY signed URL. Was 7 days; links already
- * issued keep their own `exp` and stay valid until it passes.
+ * Validity window of a URL minted for an API RESPONSE (UploadUrlSigningInterceptor
+ * passes it explicitly): the client that gets it is signed in and re-fetches the
+ * row, so 24 h is plenty. Was 7 days; links already issued keep their own `exp`
+ * and stay valid until it passes.
  */
-const DEFAULT_TTL_SEC = 24 * 60 * 60; // 24 hours
+export const UPLOADS_RESPONSE_TTL_SEC = 24 * 60 * 60; // 24 hours
 /**
- * For a link that leaves the app and is opened later by a person with no session
- * (the aviz download link in the beneficiary's e-mail/SMS). Pass it explicitly as
- * `ttlSec`; it is the old default and the ceiling verification accepts.
+ * Validity window of a link that leaves the app and is opened later by a person
+ * with no session (the aviz download link in the beneficiary's e-mail/SMS, the OTA
+ * APK URL). It is ALSO the DEFAULT of `signUploadUrl`, so a call site that passes no
+ * `ttlSec` keeps its historical 7-day behaviour — shortening the default silently cut
+ * the life of those links to 24 h. It is the old TTL and the ceiling verification
+ * accepts.
  */
 export const UPLOADS_EXTERNAL_LINK_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 /**
@@ -67,6 +72,16 @@ let configured: UploadsSigningConfig | null = null;
  *    once that window has passed to stop accepting the old key altogether.
  *  - not set                    -> the JWT secret signs and verifies (unchanged
  *    behaviour), with a warning so the gap is visible.
+ *  - `UPLOADS_SIGNING_KEY` set AND `UPLOADS_SIGNING_KEY_VERIFY_ONLY=true` -> the first
+ *    step of a two-step rollout: the JWT secret still SIGNS, but the dedicated key is
+ *    already ACCEPTED when verifying. Why two steps: a Swarm rolling update runs old
+ *    and new replicas side by side behind one VIP, so a replica that has switched to
+ *    signing with the dedicated key mints links that an older replica (verifying only
+ *    the JWT secret) answers with 401. Deploy this mode first; once EVERY replica runs
+ *    it, remove the flag and redeploy — now every replica, old or new, already verifies
+ *    both keys, so the switch (and a rollback to this mode) causes no 401s.
+ *    A rollback to a build older than this code cannot be made safe: it knows nothing
+ *    of the dedicated key.
  */
 export function loadUploadsSigningConfig(
   read: (key: string) => string | undefined,
@@ -84,6 +99,19 @@ export function loadUploadsSigningConfig(
   }
   if (dedicated.length < 32) {
     warn('UPLOADS_SIGNING_KEY is shorter than 32 characters — use a long random value.');
+  }
+  const verifyOnly =
+    (read('UPLOADS_SIGNING_KEY_VERIFY_ONLY') ?? 'false').trim().toLowerCase() === 'true';
+  if (verifyOnly) {
+    warn(
+      'UPLOADS_SIGNING_KEY_VERIFY_ONLY=true: the dedicated key is accepted when verifying, but new ' +
+        'URLs are still signed with SUPABASE_JWT_SECRET. Remove the flag once every replica runs this mode.',
+    );
+    return {
+      signKey: jwtSecret,
+      verifyKeys: dedicated !== jwtSecret ? [jwtSecret, dedicated] : [jwtSecret],
+      usingFallback: true,
+    };
   }
   const acceptLegacy =
     (read('UPLOADS_ACCEPT_LEGACY_SIGNATURES') ?? 'true').toLowerCase() !== 'false';
@@ -122,7 +150,7 @@ export function signUploadUrl(
   url: string,
   secret: string,
   nowMs: number,
-  ttlSec: number = DEFAULT_TTL_SEC,
+  ttlSec: number = UPLOADS_EXTERNAL_LINK_TTL_SEC,
 ): string {
   if (!isUploadUrl(url)) return url;
   const key = configured?.signKey ?? secret;

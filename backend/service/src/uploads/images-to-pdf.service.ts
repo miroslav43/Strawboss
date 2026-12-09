@@ -47,11 +47,11 @@ export class ImagesToPdfService {
       );
     } catch (err) {
       // A photo sharp cannot decode is the CALLER's fault: 400, not a 5xx the
-      // phone's outbox would retry forever. Same wording as the avatar path.
-      throw new BadRequestException(
-        err instanceof Error ? `Invalid image: ${err.message}` : 'Invalid image',
-        { cause: err },
-      );
+      // phone's outbox would retry forever. The response says only "Invalid image" —
+      // sharp's own message (library internals, a path, a codec detail) goes in
+      // `cause`, which AllExceptionsFilter writes to the log and never to the caller.
+      // This is the PUBLIC arrival-CMR upload, so nothing of the library may leak (F138).
+      throw new BadRequestException('Invalid image', { cause: err });
     }
 
     const html = `<!doctype html>

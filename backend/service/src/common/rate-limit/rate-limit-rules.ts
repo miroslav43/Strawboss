@@ -18,7 +18,7 @@
 export interface RateRule {
   /** Redis namespace + the label in the "limit exceeded" log line. */
   name: string;
-  /** HTTP method this rule applies to, or `*` for any. */
+  /** HTTP method this rule applies to, or `*` for any (PATCH/PUT/DELETE included; not OPTIONS). */
   method: 'GET' | 'POST' | '*';
   /** Tested against the canonical (decoded, slash-collapsed) path. */
   pattern: RegExp;
@@ -91,15 +91,29 @@ export const RATE_RULES: readonly RateRule[] = [
     limit: 30,
     windowSec: MINUTE,
   },
-  // PIN attempts on the public portal: every POST that carries a PIN/code
-  // (verify + submit, org-code and per-beneficiary variants), per address and per
-  // portal/beneficiary — a 4-digit space must not be walkable from one address.
+  // PIN verification on the public portal (org-code and per-beneficiary variants),
+  // per address and per portal/beneficiary — a 4-digit space must not be walkable
+  // from one address. ONLY `verify` is capped this tightly: it is the call a person
+  // makes once per session. `requests` is NOT a "PIN attempt" budget — one submitted
+  // transport is one POST there (a beneficiary ordering a dozen trucks in a quarter of
+  // an hour is normal use), and wrong PINs on it are already counted and locked out by
+  // PinThrottleService (8 failures -> 15 min lockout).
   {
-    name: 'public-pin-attempts',
+    name: 'public-pin-verify',
     method: 'POST',
-    pattern: /^\/api\/v1\/public\/portal\/([^/]+)\/(?:beneficiary\/([^/]+)\/)?(?:verify|requests)$/,
+    pattern: /^\/api\/v1\/public\/portal\/([^/]+)\/(?:beneficiary\/([^/]+)\/)?verify$/,
     key: (ip, m) => `${ip}:${slugPart(m[1])}:${slugPart(m[2])}`,
     limit: 10,
+    windowSec: QUARTER_HOUR,
+  },
+  // Submitting transports on the public portal: a generous flood guard (8 per
+  // minute on average per address and portal/beneficiary), not a PIN-guessing limit.
+  {
+    name: 'public-requests',
+    method: 'POST',
+    pattern: /^\/api\/v1\/public\/portal\/([^/]+)\/(?:beneficiary\/([^/]+)\/)?requests$/,
+    key: (ip, m) => `${ip}:${slugPart(m[1])}:${slugPart(m[2])}`,
+    limit: 120,
     windowSec: QUARTER_HOUR,
   },
 ];

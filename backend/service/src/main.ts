@@ -22,6 +22,26 @@ function intEnv(name: string, fallback: number, min: number): number {
   return Number.isInteger(n) && n >= min ? n : fallback;
 }
 
+/**
+ * Fastify's `trustProxy`: how many proxy hops to believe when reading the client
+ * address from X-Forwarded-For. Default 1 (nginx). `TRUSTED_PROXY` overrides it with
+ * a hop count (`2`) or a comma-separated list of addresses/CIDRs (`10.0.1.0/24`) —
+ * the lever for pinning the trusted peer to nginx's address on the overlay once that
+ * address is known. A bare default CIDR such as 10.0.0.0/8 is NOT used: the overlay
+ * itself lives inside it, so it would trust the same peers as `1` while breaking the
+ * moment the overlay subnet is not in that range.
+ */
+function trustProxySetting(): number | string[] {
+  const raw = process.env.TRUSTED_PROXY?.trim();
+  if (!raw) return 1;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const list = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : 1;
+}
+
 async function bootstrap() {
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
@@ -29,13 +49,23 @@ async function bootstrap() {
       // Exactly one proxy in front (nginx). With 1 trusted hop `request.ip` is the
       // address nginx saw instead of nginx's own overlay address (10.0.1.x) — the
       // logs, the rate limiter and the audit trail all key on it. nginx APPENDS to
-      // X-Forwarded-For, so a client-forged prefix never reaches the position read.
-      trustProxy: 1,
+      // X-Forwarded-For, so for traffic that comes THROUGH nginx a client-forged
+      // prefix never reaches the position read.
+      // Limit of this model (same trust as the old X-Real-IP guards, not a
+      // regression): `1` trusts whatever peer connects directly, so another container
+      // on the strawboss-net overlay that talks to strawboss-backend:3001 itself can
+      // choose its own `request.ip` and slip past the per-IP limits. Public traffic
+      // cannot do that (only nginx publishes a port). To close it, set TRUSTED_PROXY to
+      // nginx's overlay address/CIDR once pinned (see trustProxySetting).
+      trustProxy: trustProxySetting(),
       // Node's server.requestTimeout: the longest the server will wait to RECEIVE a
-      // whole request (it is not a handler deadline). Set just under nginx's 60 s
-      // proxy_read_timeout so a stalled client connection is dropped by us rather
-      // than idling until nginx gives up; nginx buffers request bodies, so even a
-      // 250 MB APK reaches the backend at LAN speed. 0 disables; env overrides.
+      // whole request (it is not a handler deadline — a handler that hangs after the
+      // body arrived keeps running past nginx's 504; F05 stays PARTIAL until a global
+      // handler-timeout interceptor is added and tested on one endpoint first). Set
+      // just under nginx's 60 s proxy_read_timeout so a stalled client connection is
+      // dropped by us rather than idling until nginx gives up; nginx buffers request
+      // bodies, so even a 250 MB APK reaches the backend at LAN speed. 0 disables;
+      // env overrides.
       requestTimeout: intEnv('HTTP_REQUEST_TIMEOUT_MS', 55_000, 0),
       // Idle keep-alive sockets (loopback healthchecks, direct admin->backend calls).
       // Fastify's own default, made explicit; stays above any upstream keep-alive.

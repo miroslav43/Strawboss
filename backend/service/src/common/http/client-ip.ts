@@ -2,9 +2,11 @@
  * Client address helpers.
  *
  * The backend sits behind exactly one proxy hop (nginx), and the Fastify
- * instance is created with `trustProxy: 1`, so `request.ip` is the address nginx
+ * instance is created with `trustProxy: 1` by default, so `request.ip` is the address nginx
  * itself saw (nginx APPENDS to X-Forwarded-For, so a client-supplied prefix never
- * reaches the position Fastify reads). Loopback health probes carry no
+ * reaches the position Fastify reads — for traffic that goes THROUGH nginx; a peer on
+ * the overlay that connects to the backend directly can still pick its own `ip`, see
+ * `trustProxySetting` in main.ts / TRUSTED_PROXY). Loopback health probes carry no
  * X-Forwarded-For, so their `ip` stays 127.0.0.1.
  */
 

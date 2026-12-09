@@ -22,8 +22,15 @@ export const envSchema = z.object({
   //   UPLOADS_SIGNING_KEY               dedicated HMAC key for /api/v1/uploads signed URLs
   //                                     (>= 32 random chars). Unset = fall back to
   //                                     SUPABASE_JWT_SECRET, with a boot warning.
+  //   UPLOADS_SIGNING_KEY_VERIFY_ONLY   'true' = step 1 of the rollout: the dedicated key is
+  //                                     already ACCEPTED, but the JWT secret still SIGNS. Deploy
+  //                                     this first, then remove the flag (step 2) — switching in
+  //                                     one rolling update gives a few minutes of 401 on images
+  //                                     (a replica on the old config cannot verify the new key).
   //   UPLOADS_ACCEPT_LEGACY_SIGNATURES  'false' stops verifying links signed with the JWT
   //                                     secret (set it ~8 days after UPLOADS_SIGNING_KEY).
+  //   TRUSTED_PROXY (1)                 Fastify trustProxy: hop count, or comma-separated
+  //                                     addresses/CIDRs of the proxy (nginx on the overlay).
   //   DB_STATEMENT_TIMEOUT_MS           when set, sends statement_timeout (+ lock_timeout
   //                                     DB_LOCK_TIMEOUT_MS=10000, idle_in_transaction
   //                                     DB_IDLE_IN_TX_TIMEOUT_MS=60000) as connection

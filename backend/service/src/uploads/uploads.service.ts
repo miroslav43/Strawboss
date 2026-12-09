@@ -395,9 +395,8 @@ export class UploadsService {
         .webp({ quality: AVATAR_OUTPUT_QUALITY })
         .toBuffer();
     } catch (err) {
-      throw new BadRequestException(
-        err instanceof Error ? `Invalid image: ${err.message}` : 'Invalid image',
-      );
+      // Library message only in the log (`cause`), never in the response (F138).
+      throw new BadRequestException('Invalid image', { cause: err });
     }
 
     try {

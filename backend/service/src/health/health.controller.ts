@@ -22,7 +22,13 @@ export class HealthController {
    * The Swarm healthcheck (docker-stack.yml). 200 while the process can serve an
    * authenticated request and its event loop is not blocked; 503 otherwise, which
    * makes Swarm replace the replica. See HealthService for exactly what is and is
-   * not part of that decision (the database deliberately is not).
+   * not part of that decision (the database deliberately is not — so neither is an
+   * in-flight request that is merely waiting on the database: a pooler outage would
+   * then restart both replicas in a loop).
+   *
+   * DEPLOY WIRING: this route is only effective once docker-stack.yml's backend
+   * healthcheck points at it (`http://127.0.0.1:3001/api/v1/health/live`, today it
+   * still calls the static `/api/v1/health`).
    */
   @Public()
   @Get('live')

@@ -63,7 +63,12 @@ export function registerRateLimitHooks(
 ): void {
   fastify.addHook('onRequest', async (req, reply) => {
     const method = req.method;
-    if (method !== 'GET' && method !== 'POST') return;
+    // A CORS preflight never reaches a handler and carries no credentials — counting
+    // it would charge the browser's own bookkeeping to the caller's budget. Every
+    // other method is matched: rules that name GET/POST skip themselves in
+    // `matchRules`, while the `*` rules (all of /public/*) must also cover the
+    // PATCH/PUT/DELETE routes — e.g. the PIN-carrying beneficiary-record PATCHes.
+    if (method === 'OPTIONS') return;
     const path = matchPath(req);
     const matches = matchRules(method, path);
     if (matches.length === 0) return;

@@ -2,7 +2,11 @@ import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nes
 import { ConfigService } from '@nestjs/config';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
-import { isUploadUrl, signUploadUrl } from '../../uploads/uploads-signing';
+import {
+  isUploadUrl,
+  signUploadUrl,
+  UPLOADS_RESPONSE_TTL_SEC,
+} from '../../uploads/uploads-signing';
 
 /**
  * Recursively rewrites every `/api/v1/uploads/...` string in an outgoing
@@ -10,6 +14,10 @@ import { isUploadUrl, signUploadUrl } from '../../uploads/uploads-signing';
  * route (registered on raw Fastify, outside Nest's AuthGuard) then verifies that
  * signature — closing the unauthenticated-file-access hole while keeping plain
  * `<img src>` working. Egress-only: stored DB values are never mutated.
+ *
+ * The response TTL (24 h, F101) is passed EXPLICITLY here rather than being the
+ * default of `signUploadUrl`: the other callers (aviz e-mail/SMS link, OTA APK URL)
+ * hand the link to someone with no session and keep the 7-day default.
  */
 @Injectable()
 export class UploadUrlSigningInterceptor implements NestInterceptor {
@@ -24,7 +32,9 @@ export class UploadUrlSigningInterceptor implements NestInterceptor {
 
 function signDeep(value: unknown, secret: string, nowMs: number, seen: WeakSet<object>): unknown {
   if (typeof value === 'string') {
-    return isUploadUrl(value) ? signUploadUrl(value, secret, nowMs) : value;
+    return isUploadUrl(value)
+      ? signUploadUrl(value, secret, nowMs, UPLOADS_RESPONSE_TTL_SEC)
+      : value;
   }
   if (Array.isArray(value)) {
     return value.map((v) => signDeep(v, secret, nowMs, seen));

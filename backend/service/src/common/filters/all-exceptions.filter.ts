@@ -200,6 +200,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
         : undefined);
     const path = pathWithoutQuery(request.url);
 
+    const causeText =
+      exception instanceof HttpException && exception.cause !== undefined
+        ? exception.cause instanceof Error
+          ? exception.cause.message
+          : String(exception.cause)
+        : undefined;
+
     if (statusCode >= 500) {
       // The ONE place a 5xx is logged (the old LoggingInterceptor wrote a second
       // copy of every one — 289 duplicated pairs in a week). For an unexpected
@@ -220,14 +227,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
           : {}),
         // An HttpException built with `{ cause }` keeps the underlying error out of
         // the response (generic message) but in the log.
-        ...(exception instanceof HttpException && exception.cause !== undefined
-          ? {
-              cause:
-                exception.cause instanceof Error
-                  ? exception.cause.message
-                  : String(exception.cause),
-            }
-          : {}),
+        ...(causeText !== undefined ? { cause: causeText } : {}),
         stack: exception instanceof Error ? exception.stack : undefined,
       });
     } else {
@@ -242,6 +242,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
         path,
         requestId,
         ...(details ? { details } : {}),
+        // Same as the 5xx line: the underlying error of a 4xx built with `{ cause }`
+        // (e.g. the sharp decode error behind "Invalid image") is kept out of the
+        // response but must stay diagnosable here.
+        ...(causeText !== undefined ? { cause: causeText } : {}),
         // Makes "which org hit which disabled feature, how often" greppable in
         // logs/web/warn/ without adding a bespoke log line at every gate.
         ...(code ? { code } : {}),
