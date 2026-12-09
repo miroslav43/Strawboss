@@ -79,12 +79,17 @@ UPDATE trips
    AND iteration_index = 1;
 
 -- ──────────────────────────────────────────────────────────────────────────
--- 4) Helper view: trip_courses (read-only, no DDL guard needed for views)
+-- 4) Helper view: trip_courses (read-only)
 --    Aggregates a course (root trip + its descendants) into one row with
 --    counts. Used by admin dashboards and the deposit incoming list.
+--    Val 1 / D1 (2026-12-09, N05): the view is owned by postgres (BYPASSRLS),
+--    so without security_invoker it returned EVERY org's trips to whoever could
+--    SELECT it — and the old DROP + CREATE handed it the default anon /
+--    authenticated grants again on every `db:migrate` re-run. Now:
+--    CREATE OR REPLACE (same column list, keeps the ACL, no drop window),
+--    security_invoker = true, and the API roles' grants revoked right away.
 -- ──────────────────────────────────────────────────────────────────────────
-DROP VIEW IF EXISTS trip_courses;
-CREATE VIEW trip_courses AS
+CREATE OR REPLACE VIEW trip_courses WITH (security_invoker = true) AS
 WITH RECURSIVE course_tree AS (
   -- roots
   SELECT
@@ -129,6 +134,14 @@ GROUP BY course_root_id;
 
 COMMENT ON VIEW trip_courses IS
   'Plan C — aggregates a multi-iteration trip course into a single row. Read-only.';
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON trip_courses FROM anon, authenticated;
+  END IF;
+END $$;
 
 -- ──────────────────────────────────────────────────────────────────────────
 -- 5) RLS: no new tables. The existing per-row trip / user policies cover

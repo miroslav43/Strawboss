@@ -61,6 +61,13 @@ own_fn AS (
     AND NOT EXISTS (SELECT 1 FROM pg_depend d
                     WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
 ),
+-- Același tipar ca în 00102 secțiunea 4 (coloane „secrete" nu se acordă niciodată).
+rt_col AS (
+  SELECT a.attrelid AS oid, a.attnum, c.relname || '.' || a.attname AS col,
+         a.attname ~* '(^|_)(token|secret|pin|hash|key|password|passwd|salt|otp)(_|$)' AS secret
+  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+  WHERE a.attrelid IN (SELECT oid FROM rt) AND a.attnum > 0 AND NOT a.attisdropped
+),
 user_cols(col, expected) AS (
   VALUES ('pin', false), ('password_hash', false), ('email', false), ('phone', false),
          ('username', false), ('full_name', false),
@@ -87,10 +94,42 @@ SELECT verificare, rezultat, detalii FROM (
     AND has_table_privilege('authenticated', oid, 'SELECT')
     AND oid NOT IN (SELECT oid FROM rt)
   UNION ALL
-  SELECT 4, 'A4  authenticated: SELECT pe toate cele 9 tabele Realtime',
-         CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END, string_agg(oid::regclass::text, ', ')
-  FROM rt
-  WHERE NOT has_table_privilege('authenticated', oid, 'SELECT')
+  SELECT 3.5, 'A3b authenticated: grant-uri pe coloane doar în lista permisă',
+         CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END,
+         string_agg(format('%s.%s:%s:%s', c.oid::regclass, at.attname, a.grantee::regrole, a.privilege_type), ', ')
+  FROM pg_attribute at
+  JOIN pg_class c ON c.oid = at.attrelid
+  CROSS JOIN LATERAL aclexplode(at.attacl) a
+  WHERE c.relnamespace = 'public'::regnamespace
+    AND at.attacl IS NOT NULL
+    AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)
+    AND NOT (a.grantee = 'authenticated'::regrole AND a.privilege_type = 'SELECT' AND (
+               (c.oid = 'public.users'::regclass AND at.attname IN
+                  ('id', 'organization_id', 'role', 'deleted_at', 'assigned_machine_id', 'assigned_delivery_destination_id'))
+            OR (c.oid = 'public.parcels'::regclass AND at.attname IN ('id', 'organization_id'))
+            OR (c.oid IN (SELECT oid FROM rt)
+                AND at.attname !~* '(^|_)(token|secret|pin|hash|key|password|passwd|salt|otp)(_|$)')))
+  UNION ALL
+  SELECT 4, 'A4  authenticated: SELECT pe toate coloanele ne-secrete ale celor 9 tabele Realtime',
+         CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END, string_agg(col, ', ')
+  FROM rt_col
+  WHERE NOT secret
+    AND NOT has_column_privilege('authenticated', oid, attnum, 'SELECT')
+  UNION ALL
+  SELECT 4.1, 'A4b nicio coloană „secretă" (token/secret/pin/hash/key/…) citibilă pe tabelele Realtime',
+         CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END, string_agg(col, ', ')
+  FROM rt_col
+  WHERE secret
+    AND (has_column_privilege('authenticated', oid, attnum, 'SELECT')
+      OR has_column_privilege('anon', oid, attnum, 'SELECT'))
+  UNION ALL
+  SELECT 4.2, 'A4c trips.public_sign_token NU e citibil de authenticated/anon (secretul de semnare CMR)',
+         CASE WHEN count(*) = 0 THEN 'SKIP (coloana nu există)'
+              WHEN bool_or(has_column_privilege('authenticated', oid, attnum, 'SELECT')
+                        OR has_column_privilege('anon', oid, attnum, 'SELECT')) THEN 'FAIL'
+              ELSE 'OK' END, NULL
+  FROM rt_col
+  WHERE col = 'trips.public_sign_token'
   UNION ALL
   SELECT 5, 'A5  secvențe: nimic pentru anon/authenticated',
          CASE WHEN count(*) = 0 THEN 'OK' ELSE 'FAIL' END, string_agg(rel, ', ')
@@ -269,7 +308,9 @@ EXCEPTION
   WHEN OTHERS THEN RAISE NOTICE 'FAIL B1 eroare neașteptată (%): %', SQLSTATE, SQLERRM;
 END $$;
 
--- B2..B5: citiri interzise.
+-- B2..B10: citiri interzise. B9/B10: secretul de semnare CMR (coloană exclusă
+-- din grant-ul pe trips); `SELECT *` pe trips cade tot din cauza lui — normal,
+-- niciun client nu citește trips direct (backend-ul e postgres).
 DO $$
 DECLARE
   v_q     text;
@@ -282,7 +323,9 @@ BEGIN
       ('B4 SELECT audit_logs',               'SELECT 1 FROM public.audit_logs LIMIT 1'),
       ('B5 SELECT sync_idempotency',         'SELECT 1 FROM public.sync_idempotency LIMIT 1'),
       ('B6 SELECT device_push_tokens',       'SELECT 1 FROM public.device_push_tokens LIMIT 1'),
-      ('B7 EXECUTE custom_access_token_hook','SELECT public.custom_access_token_hook(''{}''::jsonb)')
+      ('B7 EXECUTE custom_access_token_hook','SELECT public.custom_access_token_hook(''{}''::jsonb)'),
+      ('B9 SELECT trips.public_sign_token',  'SELECT public_sign_token FROM public.trips LIMIT 1'),
+      ('B10 SELECT * FROM trips',            'SELECT * FROM public.trips LIMIT 1')
     ) AS v(lbl, qry)
   LOOP
     BEGIN
@@ -296,6 +339,8 @@ BEGIN
 END $$;
 
 -- B8a: Realtime — cele 9 tabele + coloanele users permise trebuie să fie citibile.
+-- `SELECT 1 FROM t` nu referă nicio coloană, deci trece și cu grant doar pe
+-- coloane (trips) — exact ca verificarea RLS a Realtime (`select 1 … where id=`).
 DO $$
 DECLARE
   t text;

@@ -49,11 +49,13 @@ CREATE POLICY admin_all_fuel_logs           ON fuel_logs            FOR ALL USIN
 CREATE POLICY admin_all_consumable_logs     ON consumable_logs      FOR ALL USING (public.user_role() = 'admin') WITH CHECK (public.user_role() = 'admin');
 CREATE POLICY admin_all_documents           ON documents            FOR ALL USING (public.user_role() = 'admin') WITH CHECK (public.user_role() = 'admin');
 CREATE POLICY admin_all_alerts              ON alerts               FOR ALL USING (public.user_role() = 'admin') WITH CHECK (public.user_role() = 'admin');
-CREATE POLICY admin_all_farmtrack_events    ON farmtrack_events     FOR ALL USING (public.user_role() = 'admin') WITH CHECK (public.user_role() = 'admin');
-CREATE POLICY admin_all_sync_idempotency    ON sync_idempotency     FOR ALL USING (public.user_role() = 'admin') WITH CHECK (public.user_role() = 'admin');
-
--- Admin read-only on audit_logs (writes are trigger-only)
-CREATE POLICY admin_read_audit_logs ON audit_logs FOR SELECT USING (public.user_role() = 'admin');
+-- farmtrack_events / sync_idempotency / audit_logs: NO policy (Val 1 / D1,
+-- 2026-12-09). They are backend-only (the backend is postgres = table owner,
+-- BYPASSRLS); RLS ON with no policy = deny for every API role. The admin
+-- policies that used to be created here (admin_all_farmtrack_events,
+-- admin_all_sync_idempotency, admin_read_audit_logs) exposed PINs / sign tokens
+-- through audit_logs (F12) and were dropped by 00102 section 8c — removed at
+-- the source so no re-run of this file can bring them back.
 
 -- ============================================================
 -- DISPATCHER — CRUD task_assignments, read all reference data,

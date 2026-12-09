@@ -29,9 +29,17 @@
 --   * triggerele legacy trg_*_audit (dublau auditul);
 --   * trip_courses security_invoker (inofensiv, vederea nu e folosită);
 --   * grant-urile EXECUTE pentru service_role adăugate de 00102 (service_role
---     le avea oricum prin PUBLIC / default ACL).
+--     le avea oricum prin PUBLIC / default ACL);
+--   * grant-urile SELECT pe coloane date de 00102 lui authenticated (users,
+--     parcels și — fără coloanele „secrete" — trips/alte tabele Realtime):
+--     snapshot-ul avea ALL la nivel de tabel, pe care §1 îl reface; un grant de
+--     tabel acoperă toate coloanele, deci cele pe coloane rămân doar redundante
+--     (inclusiv trips.public_sign_token redevine citibil — parte din rollback).
 -- Secvențele nu apar în snapshot: grant-urile lor sunt refăcute după default ACL
 -- live al lui postgres (rwU = USAGE, SELECT, UPDATE).
+-- ATENȚIE: migrațiile vechi au fost și ele corectate la sursă (00007, 00008,
+-- 00013, 00022, 00023, 00038, 00043, 00052) — un `db:migrate` complet după
+-- acest rollback NU reface starea veche, ci re-aplică 00102 (și o închide la loc).
 \set ON_ERROR_STOP 1
 \if :{?keep_guard}
 \else

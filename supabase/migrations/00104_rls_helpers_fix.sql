@@ -44,8 +44,9 @@
 -- 'dispatcher' (the self-test only touches committed labels).
 --
 -- IDEMPOTENCY: ADD VALUE IF NOT EXISTS, CREATE OR REPLACE, conditional ALTERs.
--- NOTE: 00052 re-runs CREATE OR REPLACE user_org_id() without search_path on
--- every db:migrate; this file runs later and pins it again.
+-- NOTE: 00052 re-runs CREATE OR REPLACE user_org_id() on every db:migrate; its
+-- body is now byte-identical to section 2 below (patched at the source), so the
+-- re-run no longer strips the pinned search_path. Keep the two in sync.
 -- APPLY: psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --single-transaction -f <this file>
 SET lock_timeout = '3s';
 
@@ -84,6 +85,16 @@ BEGIN
              AND ((tablename = 'geofence_events' AND policyname = 'admin_all_ge')
                OR (tablename = 'device_push_tokens' AND policyname = 'admin_tokens'))) THEN
     v_missing := v_missing || ' unscoped admin_all_ge/admin_tokens still present;';
+  END IF;
+  -- Review D1-B: once user_role() works, same-org admins could read the CMR
+  -- sign secret through a table-level SELECT on trips. 00102 grants trips
+  -- column-by-column without it.
+  IF EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid = 'public.trips'::regclass AND attname = 'public_sign_token' AND NOT attisdropped) THEN
+    IF has_column_privilege('authenticated', 'public.trips', 'public_sign_token', 'SELECT')
+       OR has_column_privilege('anon', 'public.trips', 'public_sign_token', 'SELECT') THEN
+      v_missing := v_missing || ' trips.public_sign_token readable by authenticated/anon;';
+    END IF;
   END IF;
 
   IF v_missing <> '' THEN

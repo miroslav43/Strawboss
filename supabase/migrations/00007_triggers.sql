@@ -62,88 +62,13 @@ CREATE TRIGGER trg_alerts_updated_at
   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- ============================================================
--- audit_trigger_func() — generic audit logging
--- SECURITY DEFINER so it can write to audit_logs even when
--- the calling user's RLS would block direct inserts.
+-- audit_trigger_func() + trg_{trips,bale_loads,fuel_logs,task_assignments}_audit
+-- were defined here originally. REMOVED at the source (Val 1 / D1, 2026-12-09):
+--   * the function copied whole rows — users.pin / password_hash,
+--     trips.public_sign_token — into audit_logs (F12). The only definition now
+--     lives in 00023 and is the redacting one (identical to 00102 section 1);
+--   * the four trg_*_audit triggers duplicated `audit_trigger` (00023), so
+--     every write on those tables was audited twice. 00102 section 8b drops
+--     them on existing databases.
+-- Nothing between this file and 00023 references either object.
 -- ============================================================
-CREATE OR REPLACE FUNCTION audit_trigger_func()
-RETURNS TRIGGER
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_old       JSONB;
-  v_new       JSONB;
-  v_changed   TEXT[];
-  v_op        audit_operation;
-  v_key       TEXT;
-  v_user_id   UUID;
-  v_client_id TEXT;
-BEGIN
-  -- Determine operation
-  IF TG_OP = 'INSERT' THEN
-    v_op  := 'insert';
-    v_old := NULL;
-    v_new := to_jsonb(NEW);
-    v_changed := NULL;
-  ELSIF TG_OP = 'UPDATE' THEN
-    v_op  := 'update';
-    v_old := to_jsonb(OLD);
-    v_new := to_jsonb(NEW);
-    -- Compute changed fields
-    v_changed := ARRAY(
-      SELECT key
-      FROM jsonb_each(v_new) AS n(key, value)
-      WHERE NOT v_old ? key
-         OR v_old->key IS DISTINCT FROM v_new->key
-    );
-    -- Skip audit if nothing actually changed
-    IF array_length(v_changed, 1) IS NULL THEN
-      RETURN NEW;
-    END IF;
-  END IF;
-
-  -- Try to get current user info from JWT claims (safe if not set)
-  BEGIN
-    v_user_id := (current_setting('request.jwt.claims', true)::json->>'sub')::UUID;
-  EXCEPTION WHEN OTHERS THEN
-    v_user_id := NULL;
-  END;
-
-  -- Try to get client_id from the record itself (for offline sync)
-  IF v_new ? 'client_id' THEN
-    v_client_id := v_new->>'client_id';
-  END IF;
-
-  INSERT INTO audit_logs (table_name, record_id, operation, old_values, new_values, changed_fields, user_id, client_id)
-  VALUES (
-    TG_TABLE_NAME,
-    COALESCE(NEW.id, OLD.id),
-    v_op,
-    v_old,
-    v_new,
-    v_changed,
-    v_user_id,
-    v_client_id
-  );
-
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
--- Apply audit trigger to critical tables (fires AFTER to capture final values)
-CREATE TRIGGER trg_trips_audit
-  AFTER INSERT OR UPDATE ON trips
-  FOR EACH ROW EXECUTE FUNCTION audit_trigger_func();
-
-CREATE TRIGGER trg_bale_loads_audit
-  AFTER INSERT OR UPDATE ON bale_loads
-  FOR EACH ROW EXECUTE FUNCTION audit_trigger_func();
-
-CREATE TRIGGER trg_fuel_logs_audit
-  AFTER INSERT OR UPDATE ON fuel_logs
-  FOR EACH ROW EXECUTE FUNCTION audit_trigger_func();
-
-CREATE TRIGGER trg_task_assignments_audit
-  AFTER INSERT OR UPDATE ON task_assignments
-  FOR EACH ROW EXECUTE FUNCTION audit_trigger_func();

@@ -43,14 +43,26 @@
 -- ============================================================
 -- Helper: organization_id of the calling user, from the JWT claim.
 -- Mirrors public.user_role(); NULL when the claim is absent (fail-closed).
+-- Val 1 / D1 (2026-12-09, F125): definition kept IDENTICAL to 00104 section 2
+-- (keep them in sync) — SECURITY DEFINER with search_path pinned to '' and a
+-- fully qualified body; NULLIF on the whole claims GUC so a reset '' cannot
+-- raise. This file is re-run by every `db:migrate`; the old body (no
+-- search_path) undid 00104's hardening until 00104 ran again.
+-- CREATE OR REPLACE keeps the ACL set by 00102/00104.
 -- ============================================================
-CREATE OR REPLACE FUNCTION public.user_org_id() RETURNS UUID AS $$
+CREATE OR REPLACE FUNCTION public.user_org_id()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
   SELECT NULLIF(
-    current_setting('request.jwt.claims', true)::json
+    NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::json
       -> 'app_metadata' ->> 'organization_id',
     ''
   )::uuid;
-$$ LANGUAGE sql STABLE SECURITY DEFINER;
+$$;
 
 -- ============================================================
 -- ADMIN — full CRUD, now scoped to the admin's own organization.

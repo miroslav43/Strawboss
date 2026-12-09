@@ -23,32 +23,64 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
--- Extend audit trigger to cover DELETE operations
-CREATE OR REPLACE FUNCTION audit_trigger_func()
-RETURNS TRIGGER AS $$
+-- Extend audit trigger to cover DELETE operations.
+-- Val 1 / D1 (2026-12-09): this body is the REDACTING version, byte-identical to
+-- 00102 section 1 (keep them in sync). The previous body copied whole rows —
+-- users.pin / password_hash, trips.public_sign_token — into audit_logs (F12),
+-- and since this file is re-run by every `db:migrate` it re-armed the leak until
+-- 00102 ran again. Now a re-run is a no-op for the function.
+--   * pin / password_hash / public_sign_token are stripped from old_values,
+--     new_values and changed_fields;
+--   * an UPDATE touching only last_seen_at / updated_at / sync_version is not
+--     logged (presence pings, F58);
+--   * NULLIF on app.user_id so a reset custom GUC ('') cannot raise.
+CREATE OR REPLACE FUNCTION public.audit_trigger_func()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  -- Credentials / secrets that must never reach the audit trail (F12).
+  c_redact  CONSTANT text[] := ARRAY['pin', 'password_hash', 'public_sign_token'];
+  -- Bookkeeping columns: an UPDATE touching only these is noise (F58).
+  c_noise   CONSTANT text[] := ARRAY['last_seen_at', 'updated_at', 'sync_version'];
+  v_old     jsonb;
+  v_new     jsonb;
+  v_changed text[];
+  v_user    uuid := NULLIF(current_setting('app.user_id', true), '')::uuid;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO audit_logs (table_name, record_id, operation, new_values, user_id, created_at)
-    VALUES (TG_TABLE_NAME, NEW.id, 'insert', to_jsonb(NEW),
-            current_setting('app.user_id', true)::uuid, NOW());
+    INSERT INTO public.audit_logs (table_name, record_id, operation, new_values, user_id, created_at)
+    VALUES (TG_TABLE_NAME, NEW.id, 'insert', to_jsonb(NEW) - c_redact, v_user, NOW());
     RETURN NEW;
   ELSIF TG_OP = 'UPDATE' THEN
-    INSERT INTO audit_logs (table_name, record_id, operation, old_values, new_values,
-                            changed_fields, user_id, created_at)
-    VALUES (TG_TABLE_NAME, NEW.id, 'update', to_jsonb(OLD), to_jsonb(NEW),
-            ARRAY(SELECT key FROM jsonb_each(to_jsonb(NEW))
-                  WHERE to_jsonb(NEW) -> key IS DISTINCT FROM to_jsonb(OLD) -> key),
-            current_setting('app.user_id', true)::uuid, NOW());
+    v_old := to_jsonb(OLD);
+    v_new := to_jsonb(NEW);
+    v_changed := ARRAY(
+      SELECT n.key
+      FROM jsonb_each(v_new) AS n(key, value)
+      WHERE n.value IS DISTINCT FROM v_old -> n.key
+    );
+    -- Empty set (true no-op) is contained in anything -> skipped as well.
+    IF v_changed <@ c_noise THEN
+      RETURN NEW;
+    END IF;
+    INSERT INTO public.audit_logs (table_name, record_id, operation, old_values, new_values,
+                                   changed_fields, user_id, created_at)
+    VALUES (TG_TABLE_NAME, NEW.id, 'update', v_old - c_redact, v_new - c_redact,
+            ARRAY(SELECT u.f FROM unnest(v_changed) WITH ORDINALITY AS u(f, ord)
+                  WHERE u.f <> ALL (c_redact) ORDER BY u.ord),
+            v_user, NOW());
     RETURN NEW;
   ELSIF TG_OP = 'DELETE' THEN
-    INSERT INTO audit_logs (table_name, record_id, operation, old_values, user_id, created_at)
-    VALUES (TG_TABLE_NAME, OLD.id, 'delete', to_jsonb(OLD),
-            current_setting('app.user_id', true)::uuid, NOW());
+    INSERT INTO public.audit_logs (table_name, record_id, operation, old_values, user_id, created_at)
+    VALUES (TG_TABLE_NAME, OLD.id, 'delete', to_jsonb(OLD) - c_redact, v_user, NOW());
     RETURN OLD;
   END IF;
   RETURN NULL;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 -- Re-create triggers with DELETE support
 DO $$

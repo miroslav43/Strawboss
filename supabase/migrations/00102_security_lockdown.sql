@@ -28,9 +28,11 @@
 --      anon + authenticated (functions: also from PUBLIC); default privileges
 --      of `postgres` in public no longer hand them out to new objects.
 --   4. Minimal re-GRANT for Realtime (apps/admin-web/src/lib/realtime.tsx):
---      SELECT on the 9 subscribed tables, column-level SELECT on exactly the
---      users/parcels columns their policies sub-query (never pin/password_hash),
---      EXECUTE on the policy helpers.
+--      SELECT on the 9 subscribed tables — column-level, without the
+--      secret-like columns, on any of them that has one (trips:
+--      public_sign_token) — column-level SELECT on exactly the users/parcels
+--      columns their policies sub-query (never pin/password_hash), EXECUTE on
+--      the policy helpers.
 --   5. custom_access_token_hook: EXECUTE only for supabase_auth_admin.
 --   6. Policies: backend-only tables (audit_logs, sync_idempotency,
 --      farmtrack_events) lose every policy (RLS stays ON = deny all);
@@ -50,11 +52,20 @@
 -- whole file back yet prints "ok"). Every statement here is re-runnable, and the
 -- DDL on hot tables (users, trips, audit_logs, machines …) is conditional so a
 -- re-run takes no AccessExclusive lock when the state is already right.
--- NOTE: older files re-run before this one re-open some of what is closed here
--- (00022 re-creates admin_all_ge/admin_tokens, 00023 the PIN-copying audit
--- function, 00043 the trip_courses view with default grants). A full db:migrate
--- run converges because this file runs after them — but there is a window of a
--- few seconds per run. Until the Val 4 runner exists: apply single files only.
+-- OLDER FILES PATCHED AT THE SOURCE (same commit series) so that a full
+-- db:migrate re-run never re-opens anything, not even for the seconds between
+-- the old file and this one:
+--   00007  no longer defines audit_trigger_func / the legacy trg_*_audit;
+--   00008  no longer creates the audit_logs / sync_idempotency /
+--          farmtrack_events policies (the file also aborts on re-run anyway);
+--   00013, 00038  hook REVOKE also FROM anon, authenticated;
+--   00022  cross-org policies created only on the first run (never re-created
+--          once 00052 / this file replaced them);
+--   00023  audit_trigger_func = the redacting body of section 1 (identical);
+--   00043  trip_courses: CREATE OR REPLACE ... WITH (security_invoker = true)
+--          + REVOKE (no drop, no default-grant window);
+--   00052  user_org_id() = the 00104 definition (search_path pinned).
+-- Keep section 1 and 00023 byte-identical when editing either.
 --
 -- RLS: no new tables. One new SECURITY INVOKER trigger function on users.
 SET lock_timeout = '3s';
@@ -290,8 +301,8 @@ END $$;
 
 -- ============================================================
 -- 4. Minimal re-GRANT for Realtime (postgres_changes in admin-web).
---    Realtime needs table-level SELECT (it checks has_table_privilege) and the
---    RLS policies are evaluated as `authenticated`. Any sub-query inside a
+--    Realtime needs SELECT on the table (table-level, or per column — see
+--    below) and the RLS policies are evaluated as `authenticated`. Any sub-query inside a
 --    policy is permission-checked as the querying role, so the columns those
 --    sub-queries touch need SELECT too (derived from pg_policies, snapshot
 --    2026-12-09 + the policies created below):
@@ -304,21 +315,46 @@ END $$;
 --      machines (whole table, already a Realtime table): admin_org_geofence_events
 --    NEVER users.pin / users.password_hash / email / phone. Rows stay filtered by
 --    the users/parcels RLS policies (admin: own org only).
---    Note: table-level SELECT on trips includes public_sign_token for same-org
---    admins — Realtime cannot work with column-restricted tables. Removing
---    `public` from the Data API exposed schemas closes that path entirely.
+--
+--    Secret-like columns on the 9 Realtime tables (a name token equal to
+--    token / secret / pin / hash / key / password / passwd / salt / otp, e.g.
+--    trips.public_sign_token = the CMR sign secret) are NEVER granted: such a
+--    table gets column-level SELECT on all its OTHER columns instead of
+--    table-level SELECT (table-level would cover every column). Realtime keeps
+--    working: walrus (realtime.apply_rls) computes has_column_privilege() per
+--    column and only emits the selectable ones, and its RLS probe
+--    `select exists(select 1 from <table> where id = ...)` needs only `id`.
+--    admin-web reads nothing but payload.new.id / payload.old.id.
+--    The column list is rebuilt from pg_attribute on every run (section 3 has
+--    just revoked table AND column privileges), so a column added later is
+--    picked up by the next db:migrate — and a secret-like one stays out.
 -- ============================================================
-GRANT SELECT ON TABLE
-  public.trips,
-  public.trip_requests,
-  public.task_assignments,
-  public.alerts,
-  public.parcel_daily_status,
-  public.delivery_destinations,
-  public.geofence_events,
-  public.machines,
-  public.fuel_logs
-TO authenticated;
+DO $$
+DECLARE
+  c_secret CONSTANT text := '(^|_)(token|secret|pin|hash|key|password|passwd|salt|otp)(_|$)';
+  t        regclass;
+  v_cols   text;
+  v_hidden text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'public.trips', 'public.trip_requests', 'public.task_assignments', 'public.alerts',
+    'public.parcel_daily_status', 'public.delivery_destinations', 'public.geofence_events',
+    'public.machines', 'public.fuel_logs']::regclass[]
+  LOOP
+    SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) FILTER (WHERE a.attname !~* c_secret),
+           string_agg(a.attname::text, ', ' ORDER BY a.attnum)       FILTER (WHERE a.attname ~* c_secret)
+      INTO v_cols, v_hidden
+    FROM pg_attribute a
+    WHERE a.attrelid = t AND a.attnum > 0 AND NOT a.attisdropped;
+
+    IF v_hidden IS NULL THEN
+      EXECUTE format('GRANT SELECT ON TABLE %s TO authenticated', t);
+    ELSE
+      EXECUTE format('GRANT SELECT (%s) ON TABLE %s TO authenticated', v_cols, t);
+      RAISE NOTICE '00102: % -> column-level SELECT, withheld: %', t, v_hidden;
+    END IF;
+  END LOOP;
+END $$;
 
 GRANT SELECT (id, organization_id, role, deleted_at, assigned_machine_id, assigned_delivery_destination_id)
   ON public.users TO authenticated;
@@ -362,40 +398,74 @@ END $$;
 --     its own RLS (admin_all_machines) is org-scoped as well. Stays readable by
 --     same-org admins for Realtime. read_own_ge (own machine) is kept.
 -- ============================================================
-DROP POLICY IF EXISTS admin_all_ge ON public.geofence_events;
-DROP POLICY IF EXISTS admin_org_geofence_events ON public.geofence_events;
-CREATE POLICY admin_org_geofence_events ON public.geofence_events FOR ALL
-  USING (
-    public.user_role()::text = 'admin'
-    AND EXISTS (SELECT 1 FROM public.machines m
-                WHERE m.id = geofence_events.machine_id
-                  AND m.organization_id = public.user_org_id())
-  )
-  WITH CHECK (
-    public.user_role()::text = 'admin'
-    AND EXISTS (SELECT 1 FROM public.machines m
-                WHERE m.id = geofence_events.machine_id
-                  AND m.organization_id = public.user_org_id())
-  );
+-- Conditional (review D1-A2): DROP/CREATE only when the state differs, so a
+-- re-run takes no AccessExclusive lock on the table.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public'
+             AND tablename = 'geofence_events' AND policyname = 'admin_all_ge') THEN
+    DROP POLICY admin_all_ge ON public.geofence_events;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'geofence_events'
+      AND policyname = 'admin_org_geofence_events'
+      AND permissive = 'PERMISSIVE' AND cmd = 'ALL' AND roles = '{public}'::name[]
+      AND qual       LIKE '%user_org_id()%' AND qual       LIKE '%machines%'
+      AND with_check LIKE '%user_org_id()%' AND with_check LIKE '%machines%'
+  ) THEN
+    DROP POLICY IF EXISTS admin_org_geofence_events ON public.geofence_events;
+    CREATE POLICY admin_org_geofence_events ON public.geofence_events FOR ALL
+      USING (
+        public.user_role()::text = 'admin'
+        AND EXISTS (SELECT 1 FROM public.machines m
+                    WHERE m.id = geofence_events.machine_id
+                      AND m.organization_id = public.user_org_id())
+      )
+      WITH CHECK (
+        public.user_role()::text = 'admin'
+        AND EXISTS (SELECT 1 FROM public.machines m
+                    WHERE m.id = geofence_events.machine_id
+                      AND m.organization_id = public.user_org_id())
+      );
+  END IF;
+END $$;
 
 -- 7b. device_push_tokens (no organization_id column): admin scoped through the
 --     token owner's org. Not a Realtime table — no grant, pure defense in depth.
---     own_tokens (user's own tokens) is kept.
-DROP POLICY IF EXISTS admin_tokens ON public.device_push_tokens;
-DROP POLICY IF EXISTS admin_org_device_push_tokens ON public.device_push_tokens;
-CREATE POLICY admin_org_device_push_tokens ON public.device_push_tokens FOR ALL
-  USING (
-    public.user_role()::text = 'admin'
-    AND EXISTS (SELECT 1 FROM public.users u
-                WHERE u.id = device_push_tokens.user_id
-                  AND u.organization_id = public.user_org_id())
-  )
-  WITH CHECK (
-    public.user_role()::text = 'admin'
-    AND EXISTS (SELECT 1 FROM public.users u
-                WHERE u.id = device_push_tokens.user_id
-                  AND u.organization_id = public.user_org_id())
-  );
+--     own_tokens (user's own tokens) is kept. Conditional like 7a.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public'
+             AND tablename = 'device_push_tokens' AND policyname = 'admin_tokens') THEN
+    DROP POLICY admin_tokens ON public.device_push_tokens;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'device_push_tokens'
+      AND policyname = 'admin_org_device_push_tokens'
+      AND permissive = 'PERMISSIVE' AND cmd = 'ALL' AND roles = '{public}'::name[]
+      AND qual       LIKE '%user_org_id()%' AND qual       LIKE '%users%'
+      AND with_check LIKE '%user_org_id()%' AND with_check LIKE '%users%'
+  ) THEN
+    DROP POLICY IF EXISTS admin_org_device_push_tokens ON public.device_push_tokens;
+    CREATE POLICY admin_org_device_push_tokens ON public.device_push_tokens FOR ALL
+      USING (
+        public.user_role()::text = 'admin'
+        AND EXISTS (SELECT 1 FROM public.users u
+                    WHERE u.id = device_push_tokens.user_id
+                      AND u.organization_id = public.user_org_id())
+      )
+      WITH CHECK (
+        public.user_role()::text = 'admin'
+        AND EXISTS (SELECT 1 FROM public.users u
+                    WHERE u.id = device_push_tokens.user_id
+                      AND u.organization_id = public.user_org_id())
+      );
+  END IF;
+END $$;
 
 -- 7c. machines / delivery_destinations are now SELECT-able by authenticated
 --     (Realtime). Their driver / loader / baler read policies from 00008/00009
@@ -508,9 +578,13 @@ DECLARE
     'public.machines', 'public.fuel_logs']::regclass[];
   v_helpers regprocedure[] := ARRAY[
     'public.user_role()', 'public.user_id()', 'public.user_org_id()']::regprocedure[];
+  -- Same pattern as section 4 (keep in sync).
+  c_secret CONSTANT text := '(^|_)(token|secret|pin|hash|key|password|passwd|salt|otp)(_|$)';
   v_bad text;
 BEGIN
   -- 9a. relation-level ACL entries for anon/authenticated on objects we own
+  --     (table-level SELECT for authenticated is tolerated on the Realtime
+  --     tables; 9a' below makes sure none of them exposes a secret column)
   SELECT string_agg(DISTINCT format('%s:%s:%s', c.oid::regclass, a.grantee::regrole, a.privilege_type), ', ')
     INTO v_bad
   FROM pg_class c
@@ -540,9 +614,46 @@ BEGIN
     AND NOT (a.grantee = 'authenticated'::regrole AND a.privilege_type = 'SELECT' AND (
                (c.oid = 'public.users'::regclass AND at.attname IN
                   ('id', 'organization_id', 'role', 'deleted_at', 'assigned_machine_id', 'assigned_delivery_destination_id'))
-            OR (c.oid = 'public.parcels'::regclass AND at.attname IN ('id', 'organization_id'))));
+            OR (c.oid = 'public.parcels'::regclass AND at.attname IN ('id', 'organization_id'))
+            OR (c.oid = ANY (v_realtime::oid[]) AND at.attname !~* c_secret)));
   IF v_bad IS NOT NULL THEN
     RAISE EXCEPTION '00102 self-check: unexpected column grants survive: %', v_bad;
+  END IF;
+
+  -- 9a'. Realtime tables: no secret-like column readable by authenticated/anon
+  --      (covers table-level AND column-level grants) ...
+  SELECT string_agg(format('%s.%s', c.oid::regclass, at.attname), ', ')
+    INTO v_bad
+  FROM pg_class c
+  JOIN pg_attribute at ON at.attrelid = c.oid AND at.attnum > 0 AND NOT at.attisdropped
+  WHERE c.oid = ANY (v_realtime::oid[])
+    AND at.attname ~* c_secret
+    AND (has_column_privilege('authenticated', c.oid, at.attnum, 'SELECT')
+      OR has_column_privilege('anon', c.oid, at.attnum, 'SELECT'));
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION '00102 self-check: secret-like columns readable through the API roles: %', v_bad;
+  END IF;
+
+  --      ... and the named one from the review, explicitly (CMR sign secret).
+  IF EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid = 'public.trips'::regclass AND attname = 'public_sign_token' AND NOT attisdropped) THEN
+    IF has_column_privilege('authenticated', 'public.trips', 'public_sign_token', 'SELECT')
+       OR has_column_privilege('anon', 'public.trips', 'public_sign_token', 'SELECT') THEN
+      RAISE EXCEPTION '00102 self-check: trips.public_sign_token is readable by authenticated/anon';
+    END IF;
+  END IF;
+
+  -- 9a''. ... while every other column of the Realtime tables IS readable
+  --       (complete Realtime payloads; catches a column the grant list missed).
+  SELECT string_agg(format('%s.%s', c.oid::regclass, at.attname), ', ')
+    INTO v_bad
+  FROM pg_class c
+  JOIN pg_attribute at ON at.attrelid = c.oid AND at.attnum > 0 AND NOT at.attisdropped
+  WHERE c.oid = ANY (v_realtime::oid[])
+    AND at.attname !~* c_secret
+    AND NOT has_column_privilege('authenticated', c.oid, at.attnum, 'SELECT');
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION '00102 self-check: authenticated is missing SELECT on Realtime columns: %', v_bad;
   END IF;
 
   IF has_column_privilege('authenticated', 'public.users', 'pin', 'SELECT')
@@ -635,6 +746,8 @@ END $$;
 --     Each probe runs in a sub-transaction that is always rolled back, which
 --     also restores the role and the claims. 42501 => abort; any other error
 --     => inconclusive NOTICE (re-check with verify-00102.sql).
+--     Plus one NEGATIVE probe: `SELECT public_sign_token FROM trips` must be
+--     refused with 42501 (column-level grant from section 4); success aborts.
 DO $$
 DECLARE
   t text;
@@ -679,6 +792,32 @@ BEGIN
         v_inconclusive := v_inconclusive || format(' [%s: %s %s]', t, SQLSTATE, SQLERRM);
     END;
   END LOOP;
+
+  -- Negative probe: the CMR sign secret must be refused by the executor.
+  IF EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid = 'public.trips'::regclass AND attname = 'public_sign_token' AND NOT attisdropped) THEN
+    BEGIN
+      PERFORM set_config('request.jwt.claims',
+        '{"sub":"00000000-0000-0000-0000-000000000000","role":"authenticated",'
+        '"app_metadata":{"role":"admin","organization_id":"00000000-0000-0000-0000-000000000000"}}',
+        true);
+      PERFORM set_config('role', 'authenticated', true);
+      EXECUTE 'SELECT public_sign_token FROM public.trips LIMIT 0';
+      RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '__00102_secret_readable__';
+    EXCEPTION
+      WHEN insufficient_privilege THEN
+        NULL;  -- expected
+      WHEN raise_exception THEN
+        IF SQLERRM = '__00102_secret_readable__' THEN
+          -- raised from the handler: the sub-transaction (role, claims) is
+          -- already rolled back; this aborts the whole file.
+          RAISE EXCEPTION '00102 probe: authenticated can SELECT trips.public_sign_token';
+        END IF;
+        v_inconclusive := v_inconclusive || format(' [trips.public_sign_token: %s]', SQLERRM);
+      WHEN OTHERS THEN
+        v_inconclusive := v_inconclusive || format(' [trips.public_sign_token: %s %s]', SQLSTATE, SQLERRM);
+    END;
+  END IF;
 
   IF v_bad <> '' THEN
     RAISE EXCEPTION '00102 probe: authenticated would lose Realtime access:%', v_bad;

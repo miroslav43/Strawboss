@@ -23,6 +23,11 @@
 --   => ~9k rânduri/lot), -v stop_block=N (procesează doar [start_block, N) —
 --   pentru rulare pe bucăți cu VACUUM între ele, dacă discul e strâmt),
 --   -v sleep_ms=500 (pauză între loturi).
+--   RECOMANDAT pe prod: nu rula direct, ci prin purge-audit-run.sh (același
+--   director) — bucăți de N blocuri, VACUUM între ele, oprire automată dacă
+--   baza crește peste o limită, reluare din fișierul de stare. Runner-ul trece
+--   -v runner=1: se sar numărătorile pe toată tabela (PASUL 1, PASUL 6) și
+--   VACUUM-ul (PASUL 5), pe care le face el o singură dată / între bucăți.
 --
 -- DE CE NU SE POATE „UITA" RULE-UL audit_logs_no_update:
 --   Fiecare lot e O SINGURĂ tranzacție: DROP RULE -> UPDATE -> CREATE RULE ->
@@ -68,6 +73,10 @@
 \else
   \set sleep_ms 500
 \endif
+\if :{?runner}
+\else
+  \set runner 0
+\endif
 
 SET application_name = 'strawboss-purge-audit-f12';
 SET statement_timeout = 0;                     -- doar în această sesiune
@@ -92,6 +101,9 @@ END $$;
 -- ============================================================
 -- PASUL 1 — DRY-RUN: câte rânduri au chei sensibile (doar citire, full scan).
 -- ============================================================
+\if :runner
+\echo '== PASUL 1: sărit (runner=1 — numărătoarea pe toată tabela o face runner-ul o singură dată)'
+\else
 \echo '== PASUL 1: rânduri cu chei sensibile (înainte)'
 SELECT table_name,
        count(*) AS rows_with_keys,
@@ -105,17 +117,21 @@ WHERE old_values ?| ARRAY['pin', 'password_hash', 'public_sign_token']
    OR changed_fields && ARRAY['pin', 'password_hash', 'public_sign_token']
 GROUP BY table_name
 ORDER BY table_name;
+\endif
 
 SELECT pg_size_pretty(pg_relation_size('public.audit_logs'))       AS heap,
        pg_size_pretty(pg_total_relation_size('public.audit_logs')) AS total_with_toast_and_indexes,
        pg_relation_size('public.audit_logs') / current_setting('block_size')::bigint AS heap_blocks,
        pg_size_pretty(pg_database_size(current_database()))         AS database_size;
 
+\if :runner
+\else
 \echo '== Planul unui lot (trebuie să conțină „Tid Range Scan", nu „Seq Scan"):'
 EXPLAIN (COSTS OFF)
 SELECT 1 FROM public.audit_logs
 WHERE ctid >= '(0,0)'::tid AND ctid < '(2000,0)'::tid
   AND (old_values ?| ARRAY['pin'] OR new_values ?| ARRAY['pin'] OR changed_fields && ARRAY['pin']);
+\endif
 
 \if :apply
 -- ============================================================
@@ -246,6 +262,9 @@ ORDER BY rulename;
 DO $$ BEGIN RAISE EXCEPTION 'purjare incompletă — reia cu start_block (RULE-ul este prezent)'; END $$;
 \endif
 
+\if :runner
+\echo '== runner=1: bucata s-a terminat; VACUUM-ul și controlul final le face purge-audit-run.sh'
+\else
 -- ============================================================
 -- PASUL 5 — VACUUM (ANALYZE): marchează versiunile vechi (cu PIN-uri) ca spațiu
 -- refolosibil și actualizează statisticile. Nu micșorează fișierul.
@@ -270,6 +289,7 @@ SELECT pg_size_pretty(pg_total_relation_size('public.audit_logs')) AS total_afte
        n_live_tup, n_dead_tup, last_vacuum
 FROM pg_stat_user_tables
 WHERE relid = 'public.audit_logs'::regclass;
+\endif
 \else
 \echo '== DRY-RUN terminat. Nimic nu a fost modificat. Pentru aplicare: -v apply=1'
 \endif
