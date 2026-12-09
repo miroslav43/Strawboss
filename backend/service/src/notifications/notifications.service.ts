@@ -7,6 +7,7 @@ import { tServer } from '../common';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { ReconciliationService } from '../reconciliation/reconciliation.service';
 import { AlertsService } from '../alerts/alerts.service';
+import { BaleProductionsService } from '../bale-productions/bale-productions.service';
 import { buildSimulatedPush, type SimulatePushEvent } from './simulate-push-templates';
 
 /** Hard deadline for one Expo push-API exchange (F06) — fetch() has no default timeout. */
@@ -48,6 +49,7 @@ export class NotificationsService {
     private readonly reconciliationService: ReconciliationService,
     private readonly alertsService: AlertsService,
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger,
+    private readonly baleProductionsService: BaleProductionsService,
   ) {}
 
   /**
@@ -559,32 +561,18 @@ export class NotificationsService {
     // back to the machine's operator when assigned_user_id is null — otherwise
     // geofence-confirmed production for unassigned baler tasks was silently
     // dropped.
+    //
+    // F32: through BaleProductionsService.recordParcelConfirmProduction — the same
+    // operator resolution as the old inline INSERT, but idempotent per assignment
+    // (advisory lock + one row per `parcel-confirm:<assignmentId>`), so a retried
+    // confirm (offline queue, double tap) no longer records the bales twice, and the
+    // production date is the Bucharest day rather than the DB server's CURRENT_DATE.
     if (baleCount != null && baleCount > 0) {
-      await this.drizzleProvider.db.execute(sql`
-        INSERT INTO bale_productions
-          (parcel_id, baler_id, operator_id, production_date, bale_count, end_time, organization_id)
-        SELECT
-          ta.parcel_id,
-          ta.machine_id,
-          COALESCE(ta.assigned_user_id, mo.id),
-          CURRENT_DATE,
-          ${baleCount},
-          now(),
-          ta.organization_id
-        FROM task_assignments ta
-        LEFT JOIN LATERAL (
-          SELECT mu.id
-          FROM users mu
-          WHERE mu.assigned_machine_id = ta.machine_id
-            AND mu.deleted_at IS NULL
-            AND mu.organization_id IS NOT DISTINCT FROM ta.organization_id
-          ORDER BY mu.updated_at DESC
-          LIMIT 1
-        ) mo ON TRUE
-        WHERE ta.id = ${assignmentId}::uuid
-          AND ta.parcel_id IS NOT NULL
-          AND COALESCE(ta.assigned_user_id, mo.id) IS NOT NULL
-      `);
+      const inserted = await this.baleProductionsService.recordParcelConfirmProduction(
+        assignmentId,
+        baleCount,
+      );
+      if (!inserted) return;
 
       this.winston.log('flow', `Bale production recorded via geofence confirm`, {
         context: 'NotificationsService',
