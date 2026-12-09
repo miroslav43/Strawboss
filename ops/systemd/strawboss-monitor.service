@@ -1,0 +1,23 @@
+# Monitor de disponibilitate StrawBoss — verificările de MINUT (F02).
+# Instalare: ./strawboss.sh ops:install-timers monitor   (sau vezi ops/README.md)
+[Unit]
+Description=StrawBoss availability monitor (per-minute checks)
+Documentation=file:///srv/apps/Strawboss/ops/README.md
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Rulează ca utilizatorul care e în grupul `docker` și deține .env (citește doar,
+# nu scrie nimic în repo; starea merge în ~/.local/state/strawboss-monitor).
+User=miro
+Group=miro
+WorkingDirectory=/srv/apps/Strawboss
+Environment=STRAWBOSS_ROOT=/srv/apps/Strawboss
+ExecStart=/srv/apps/Strawboss/scripts/monitor/strawboss-monitor.sh minute
+# O sondă care atârnă nu are voie să se suprapună peste următoarea: scriptul are și flock.
+TimeoutStartSec=100
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full

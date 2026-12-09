@@ -1,0 +1,23 @@
+# Backup restic local, cifrat (F22): uploads/, .env*, service-account, nginx/conf.d,
+# volumul letsencrypt, dump.rdb Redis. Retenție 7 zilnice / 4 săptămânale / 6 lunare.
+# Duminica rulează și `restic check`.
+[Unit]
+Description=StrawBoss restic backup
+Documentation=file:///srv/apps/Strawboss/ops/README.md
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root: volumele Docker (/var/lib/docker/volumes) și fișierele deținute de uid 100 nu se
+# pot citi altfel. RESTIC_PASSWORD_FILE se citește din .env (vezi .env.example).
+User=root
+WorkingDirectory=/srv/apps/Strawboss
+Environment=STRAWBOSS_ROOT=/srv/apps/Strawboss
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+ExecStart=/srv/apps/Strawboss/scripts/backup/strawboss-backup.sh
+# Prima rulare (uploads/ ~ câțiva GB) poate dura; cele următoare sunt incrementale.
+TimeoutStartSec=4h
+Nice=19
+IOSchedulingClass=idle
+PrivateTmp=yes

@@ -1,0 +1,21 @@
+# Monitor StrawBoss — verificările ZILNICE read-only (F02): SMS, curse aux blocate,
+# telefoane văzute, cadența cozilor BullMQ, backup proaspăt, certificat TLS.
+[Unit]
+Description=StrawBoss availability monitor (daily read-only checks)
+Documentation=file:///srv/apps/Strawboss/ops/README.md
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=miro
+Group=miro
+WorkingDirectory=/srv/apps/Strawboss
+Environment=STRAWBOSS_ROOT=/srv/apps/Strawboss
+ExecStart=/srv/apps/Strawboss/scripts/monitor/strawboss-monitor.sh daily
+# psql către Supabase are statement_timeout 15 s în script; marja e pentru rețea.
+TimeoutStartSec=300
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full

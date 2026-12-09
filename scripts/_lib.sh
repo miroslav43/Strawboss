@@ -101,6 +101,33 @@ _stat_size() {
   fi
 }
 
+# File permission bits as an octal string, e.g. 600 (Linux: stat -c, macOS: stat -f)
+_stat_mode() {
+  if [ "$STRAWBOSS_OS" = "macos" ]; then
+    stat -f %Lp "$1" 2>/dev/null || echo "?"
+  else
+    stat -c %a "$1" 2>/dev/null || echo "?"
+  fi
+}
+
+# File owner as "uid:gid" (numeric — names differ between host and containers)
+_stat_owner() {
+  if [ "$STRAWBOSS_OS" = "macos" ]; then
+    stat -f '%u:%g' "$1" 2>/dev/null || echo "?"
+  else
+    stat -c '%u:%g' "$1" 2>/dev/null || echo "?"
+  fi
+}
+
+# SHA-256 of a file (Linux: sha256sum, macOS: shasum -a 256)
+_sha256() {
+  if command -v sha256sum &>/dev/null; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 # Directory size in bytes
 _dir_bytes() {
   if [ ! -d "$1" ]; then

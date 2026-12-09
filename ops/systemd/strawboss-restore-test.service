@@ -1,0 +1,18 @@
+# Test lunar de restaurare (F22): restaurează ultimul snapshot restic în /tmp și verifică
+# fișierele critice. Un backup netestat nu e un backup.
+[Unit]
+Description=StrawBoss restic restore test
+Documentation=file:///srv/apps/Strawboss/ops/README.md
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/srv/apps/Strawboss
+Environment=STRAWBOSS_ROOT=/srv/apps/Strawboss
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+ExecStart=/srv/apps/Strawboss/scripts/backup/strawboss-restore-test.sh
+TimeoutStartSec=2h
+Nice=19
+IOSchedulingClass=idle
+# Fără PrivateTmp: scriptul își face singur directorul temporar sub /tmp și îl șterge.

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the StrawBoss daily read-only checks at 07:00 (Romania time)
+
+[Timer]
+# Fusul orar explicit: ora e „07:00 la București", indiferent de TZ-ul VM-ului.
+OnCalendar=*-*-* 07:00:00 Europe/Bucharest
+AccuracySec=30s
+# Dacă VM-ul a fost oprit la 07:00, rulează la pornire (altfel rezumatul zilei lipsește).
+Persistent=true
+Unit=strawboss-monitor-daily.service
+
+[Install]
+WantedBy=timers.target

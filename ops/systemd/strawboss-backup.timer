@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the StrawBoss restic backup daily at 03:30 (Romania time)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Bucharest
+RandomizedDelaySec=5min
+# VM oprit la 03:30 -> backup la pornire.
+Persistent=true
+Unit=strawboss-backup.service
+
+[Install]
+WantedBy=timers.target

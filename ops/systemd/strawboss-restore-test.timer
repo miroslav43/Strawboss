@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the StrawBoss restic restore test monthly (1st, 05:00 Romania time)
+
+[Timer]
+OnCalendar=*-*-01 05:00:00 Europe/Bucharest
+RandomizedDelaySec=10min
+Persistent=true
+Unit=strawboss-restore-test.service
+
+[Install]
+WantedBy=timers.target

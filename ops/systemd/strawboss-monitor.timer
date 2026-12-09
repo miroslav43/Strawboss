@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the StrawBoss availability monitor every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+# O rulare ratată (VM oprit) nu se recuperează: verificarea are sens doar „acum".
+Persistent=false
+Unit=strawboss-monitor.service
+
+[Install]
+WantedBy=timers.target
