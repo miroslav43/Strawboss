@@ -9,6 +9,29 @@
 
 # @section "Ops (VM)"
 
+# Root-owned copy of the scripts the ROOT units execute (backup, restore-test).
+# Those units run as root; if they ran the scripts straight from the repo (owned by the
+# dev user, and bind-mounted read-only into the n8n container as the SAME uid), anyone
+# able to write scripts/backup/ or scripts/ops/ would get root at the next run. The
+# copy lives under /usr/local/lib (writable only by root) and keeps the relative layout
+# (scripts/backup, scripts/ops, scripts/_pg-url.sh), so the scripts' relative `source`
+# lines work unchanged. STRAWBOSS_ROOT still points at the repo (set in the unit).
+# Re-run `ops:install-timers` after changing those scripts to refresh the copy.
+STRAWBOSS_OPS_LIB="/usr/local/lib/strawboss"
+
+_ops_install_root_scripts() {
+  local dest="$STRAWBOSS_OPS_LIB" f
+  info "Installing a root-owned copy of the root units' scripts into $dest (needs sudo)..."
+  sudo install -d -o root -g root -m 0755 "$dest" "$dest/scripts" "$dest/scripts/backup" "$dest/scripts/ops" \
+    || { error "could not create $dest"; return 1; }
+  for f in "$STRAWBOSS_ROOT"/scripts/backup/*.sh "$STRAWBOSS_ROOT"/scripts/ops/*.sh "$STRAWBOSS_ROOT"/scripts/_pg-url.sh; do
+    [ -f "$f" ] || continue
+    sudo install -o root -g root -m 0755 "$f" "$dest/${f#"$STRAWBOSS_ROOT"/}" \
+      || { error "copy failed: $f"; return 1; }
+  done
+  success "Root-owned scripts installed in $dest (root:root, 0755)."
+}
+
 # @cmd ops:install-timers "Install + start the systemd timers: monitor (1 min + daily 07:00), backup (03:30), restore-test (monthly) [monitor|backup|all]"
 cmd_ops__install__timers() {
   header "Install systemd timers"
@@ -26,6 +49,8 @@ cmd_ops__install__timers() {
   if [ "$what" != "monitor" ] && ! command -v restic &>/dev/null; then
     warn "restic is not installed — the backup/restore-test timers will fail until: sudo apt-get install -y restic"
   fi
+  # The backup/restore-test units run as root, from the root-owned copy (see above).
+  if [ "$what" != "monitor" ]; then _ops_install_root_scripts || return 1; fi
   info "Copying unit files to /etc/systemd/system (needs sudo)..."
   for u in "${units[@]}"; do
     sudo cp "$src/$u.service" "$src/$u.timer" /etc/systemd/system/ || { error "copy failed for $u"; return 1; }
@@ -48,6 +73,9 @@ cmd_ops__uninstall__timers() {
     sudo rm -f "/etc/systemd/system/$u.service" "/etc/systemd/system/$u.timer"
   done
   sudo systemctl daemon-reload
+  # The root-owned script copy (only ours: scripts/, then the directory if it is empty).
+  sudo rm -rf "${STRAWBOSS_OPS_LIB:?}/scripts"
+  sudo rmdir "$STRAWBOSS_OPS_LIB" 2>/dev/null || true
   success "Timers removed."
 }
 

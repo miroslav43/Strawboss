@@ -37,9 +37,12 @@ Nu am mutat nimic: mutarea unui serviciu Swarm între rețele îl repornește, i
   `scripts/ops/harden-perms.sh --apply` le aduce la 600 (fără ACL) și la `100:101` mod 0400 (uid-ul `appuser` din imagine; verificat).
   Efectul asupra containerelor: backend-ul citește service-account-ul ca owner (nicio schimbare funcțională); `.env` nu e montat
   în niciun container StrawBoss, doar citit de `docker stack deploy` (rulat de `miro`).
-- Scripturile care rulează ca root din systemd (`strawboss-backup.sh`, `strawboss-restore-test.sh`) se află în repo, care e al lui `miro`:
-  cine poate scrie în ele poate deveni root la următoarea rulare. `miro` e oricum în `docker` și `sudo`; devine o problemă dacă un alt cont
-  primește drept de scriere în repo. Păstrează `scripts/backup/` neinscriptibil pentru alții.
+- Scripturile care rulează ca root din systemd (`strawboss-backup.sh`, `strawboss-restore-test.sh`, plus `scripts/ops/_ops-lib.sh` și
+  `scripts/_pg-url.sh` pe care le încarcă) NU mai rulează din repo, care e al lui `miro` (și montat în `n8n` cu același uid 1000): cine ar
+  putea scrie în ele ar deveni root la următoarea rulare. `./strawboss.sh ops:install-timers backup` instalează o copie `root:root` 0755 în
+  `/usr/local/lib/strawboss/` și unitățile fac `ExecStart` de acolo. Costul: după orice modificare a acelor scripturi, rulează din nou
+  `ops:install-timers backup` (altfel timerul folosește versiunea veche). Rămâne deschis doar `sudo ./scripts/ops/harden-perms.sh --apply`
+  (și restul comenzilor rulate manual cu `sudo` din repo): le rulează `miro` cu bună știință, nu o unitate care pornește singură.
 
 ## 3. Swarm expune porturile de control pe toate interfețele
 

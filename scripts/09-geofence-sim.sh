@@ -32,7 +32,7 @@ _sim_resolve_target() {
 
   if [[ "$target" == *"@"* ]] || [[ "$target" == *"%"* ]]; then
     # ---- resolve by user email / username pattern ----
-    SIM_OPERATOR_ID=$(psql "$DATABASE_URL" -t -A -c "
+    SIM_OPERATOR_ID=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT id FROM users
       WHERE deleted_at IS NULL
         AND (email ILIKE '$target' OR username ILIKE '$target')
@@ -43,13 +43,13 @@ _sim_resolve_target() {
     fi
 
     local urow
-    urow=$(psql "$DATABASE_URL" -t -A -c "
+    urow=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT role, COALESCE(email,'') FROM users
       WHERE id='$SIM_OPERATOR_ID'::uuid LIMIT 1;" 2>/dev/null | head -1 | tr -d '\r') || true
     SIM_OPERATOR_ROLE="${urow%%|*}"
     SIM_OPERATOR_EMAIL="${urow##*|}"
 
-    SIM_MACHINE_ID=$(psql "$DATABASE_URL" -t -A -c "
+    SIM_MACHINE_ID=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT machine_id FROM task_assignments
       WHERE assigned_user_id='$SIM_OPERATOR_ID'::uuid
         AND assignment_date='$dt'
@@ -57,7 +57,7 @@ _sim_resolve_target() {
       LIMIT 1;" 2>/dev/null | tr -d '[:space:]') || true
 
     if [ -z "$SIM_MACHINE_ID" ]; then
-      SIM_MACHINE_ID=$(psql "$DATABASE_URL" -t -A -c "
+      SIM_MACHINE_ID=$(sb_psql "$DATABASE_URL" -t -A -c "
         SELECT assigned_machine_id FROM users
         WHERE id='$SIM_OPERATOR_ID'::uuid
           AND assigned_machine_id IS NOT NULL
@@ -73,7 +73,7 @@ _sim_resolve_target() {
     SIM_MACHINE_ID="$target"
 
     local oprow
-    oprow=$(psql "$DATABASE_URL" -t -A -c "
+    oprow=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT u.id, u.role, COALESCE(u.email,'')
       FROM task_assignments ta
       JOIN users u ON u.id = ta.assigned_user_id
@@ -91,7 +91,7 @@ _sim_resolve_target() {
 
   else
     # ---- resolve by machine code / plate ILIKE ----
-    SIM_MACHINE_ID=$(psql "$DATABASE_URL" -t -A -c "
+    SIM_MACHINE_ID=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT id FROM machines
       WHERE deleted_at IS NULL
         AND (internal_code ILIKE '$target' OR registration_plate ILIKE '$target')
@@ -102,7 +102,7 @@ _sim_resolve_target() {
     fi
 
     local oprow
-    oprow=$(psql "$DATABASE_URL" -t -A -c "
+    oprow=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT u.id, u.role, COALESCE(u.email,'')
       FROM task_assignments ta
       JOIN users u ON u.id = ta.assigned_user_id
@@ -123,10 +123,10 @@ _sim_resolve_target() {
     error "Could not resolve machine for: $raw"; return 1
   fi
 
-  SIM_MACHINE_TYPE=$(psql "$DATABASE_URL" -t -A -c "
+  SIM_MACHINE_TYPE=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT machine_type FROM machines WHERE id='$SIM_MACHINE_ID'::uuid LIMIT 1;" \
     2>/dev/null | tr -d '[:space:]') || true
-  SIM_MACHINE_CODE=$(psql "$DATABASE_URL" -t -A -c "
+  SIM_MACHINE_CODE=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT COALESCE(internal_code, registration_plate) FROM machines
     WHERE id='$SIM_MACHINE_ID'::uuid LIMIT 1;" \
     2>/dev/null | tr -d '[:space:]') || true
@@ -159,7 +159,7 @@ _sim_sign_jwt() {
 # Sign as first admin in DB
 _sim_admin_jwt() {
   local aid
-  aid=$(psql "$DATABASE_URL" -t -A -c "
+  aid=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT id FROM users WHERE role='admin' AND deleted_at IS NULL LIMIT 1;" \
     2>/dev/null | tr -d '[:space:]')
   if [ -z "$aid" ]; then error "No admin user in DB."; return 1; fi
@@ -214,7 +214,7 @@ cmd_sim__list() {
   local dt="${1:-$(date +%Y-%m-%d)}"
 
   header "Machines"
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     SELECT
       id,
       machine_type                                         AS type,
@@ -227,7 +227,7 @@ cmd_sim__list() {
     ORDER BY machine_type, code;" 2>/dev/null || true
 
   header "Assignments for $dt"
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     SELECT
       COALESCE(m.internal_code, m.registration_plate)   AS machine,
       m.machine_type                                     AS type,
@@ -249,7 +249,7 @@ cmd_sim__list() {
     ORDER BY m.machine_type;" 2>/dev/null || true
 
   header "Parcels (active, with geometry) — first 15"
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     SELECT
       id, code, COALESCE(name,'—') AS name,
       CASE WHEN boundary IS NOT NULL
@@ -265,7 +265,7 @@ cmd_sim__list() {
     LIMIT 15;" 2>/dev/null || true
 
   header "Depots / Delivery Destinations"
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     SELECT
       id, code, name,
       CASE WHEN boundary IS NOT NULL THEN 'boundary'
@@ -283,7 +283,7 @@ cmd_sim__list() {
     ORDER BY code;" 2>/dev/null || true
 
   header "Recent geofence events (last 20)"
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     SELECT
       ge.event_type                                        AS event,
       ge.geofence_type                                     AS type,
@@ -323,7 +323,7 @@ cmd_sim__gps() {
 
   if [ -z "$SIM_OPERATOR_ID" ]; then
     warn "No operator found — inserting GPS directly into DB"
-    psql "$DATABASE_URL" -c "
+    sb_psql "$DATABASE_URL" -c "
       INSERT INTO machine_location_events
         (machine_id, operator_id, lat, lon, accuracy_m, recorded_at)
       VALUES (
@@ -357,7 +357,7 @@ cmd_sim__gps() {
     success "GPS reported via API (HTTP $http)"
   else
     warn "HTTP $http (expected 204) — falling back to direct DB insert"
-    psql "$DATABASE_URL" -c "
+    sb_psql "$DATABASE_URL" -c "
       INSERT INTO machine_location_events
         (machine_id, operator_id, lat, lon, accuracy_m, recorded_at)
       VALUES ('$SIM_MACHINE_ID'::uuid,'$SIM_OPERATOR_ID'::uuid,$lat,$lon,5.0,now());" \
@@ -392,7 +392,7 @@ cmd_sim__enter() {
 
   if [ "$geofence_arg" = "auto" ]; then
     local arow
-    arow=$(psql "$DATABASE_URL" -t -A -c "
+    arow=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT ta.id, ta.status,
              COALESCE(ta.parcel_id::text,''),
              COALESCE(ta.destination_id::text,''),
@@ -428,10 +428,10 @@ cmd_sim__enter() {
     gid=$(_sim_sanitize "$geofence_arg")
 
     local pname dname
-    pname=$(psql "$DATABASE_URL" -t -A -c "
+    pname=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT COALESCE(name,'') FROM parcels
       WHERE id='$gid'::uuid AND deleted_at IS NULL LIMIT 1;" 2>/dev/null | tr -d '[:space:]') || true
-    dname=$(psql "$DATABASE_URL" -t -A -c "
+    dname=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT name FROM delivery_destinations
       WHERE id='$gid'::uuid AND deleted_at IS NULL LIMIT 1;" 2>/dev/null | tr -d '[:space:]') || true
 
@@ -445,14 +445,14 @@ cmd_sim__enter() {
 
     local col
     col=$([ "$geofence_type" = "parcel" ] && echo "parcel_id" || echo "destination_id")
-    assignment_id=$(psql "$DATABASE_URL" -t -A -c "
+    assignment_id=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT id FROM task_assignments
       WHERE machine_id='$SIM_MACHINE_ID'::uuid
         AND ${col}='$geofence_id'::uuid
         AND assignment_date='$dt'
         AND deleted_at IS NULL
       LIMIT 1;" 2>/dev/null | tr -d '[:space:]') || true
-    assignment_status=$(psql "$DATABASE_URL" -t -A -c "
+    assignment_status=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT status FROM task_assignments WHERE id='$assignment_id'::uuid LIMIT 1;" \
       2>/dev/null | tr -d '[:space:]') || true
   fi
@@ -463,13 +463,13 @@ cmd_sim__enter() {
   # ---- get centroid ----
   local crow centroid_lat centroid_lon
   if [ "$geofence_type" = "parcel" ]; then
-    crow=$(psql "$DATABASE_URL" -t -A -c "
+    crow=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT round(ST_Y(ST_Centroid(boundary))::numeric,6),
              round(ST_X(ST_Centroid(boundary))::numeric,6)
       FROM parcels WHERE id='$geofence_id'::uuid AND boundary IS NOT NULL LIMIT 1;" \
       2>/dev/null | head -1 | tr -d '\r') || true
   else
-    crow=$(psql "$DATABASE_URL" -t -A -c "
+    crow=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT round(COALESCE(ST_Y(ST_Centroid(boundary)),ST_Y(coords))::numeric,6),
              round(COALESCE(ST_X(ST_Centroid(boundary)),ST_X(coords))::numeric,6)
       FROM delivery_destinations WHERE id='$geofence_id'::uuid LIMIT 1;" \
@@ -491,7 +491,7 @@ cmd_sim__enter() {
   local op_expr
   op_expr=$([ -n "$SIM_OPERATOR_ID" ] && echo "'$SIM_OPERATOR_ID'::uuid" \
     || echo "(SELECT id FROM users WHERE role='admin' LIMIT 1)")
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     INSERT INTO machine_location_events
       (machine_id, operator_id, lat, lon, accuracy_m, recorded_at)
     VALUES ('$SIM_MACHINE_ID'::uuid, $op_expr, $centroid_lat, $centroid_lon, 5.0, now());" \
@@ -501,7 +501,7 @@ cmd_sim__enter() {
   # 2. Insert geofence ENTER event
   local assign_expr
   assign_expr=$([ -n "$assignment_id" ] && echo "'$assignment_id'::uuid" || echo "NULL")
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     INSERT INTO geofence_events
       (machine_id, assignment_id, geofence_type, geofence_id, event_type, lat, lon)
     VALUES (
@@ -513,7 +513,7 @@ cmd_sim__enter() {
 
   # 3. Update assignment status
   if [ -n "$assignment_id" ] && [ "$assignment_status" = "available" ]; then
-    psql "$DATABASE_URL" -c "
+    sb_psql "$DATABASE_URL" -c "
       UPDATE task_assignments
       SET status='in_progress', actual_start=now(), updated_at=now()
       WHERE id='$assignment_id'::uuid;" 2>/dev/null
@@ -567,7 +567,7 @@ cmd_sim__exit() {
 
   # Find last ENTER event for this machine
   local last_row
-  last_row=$(psql "$DATABASE_URL" -t -A -c "
+  last_row=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT
       ge.geofence_type,
       ge.geofence_id::text,
@@ -583,7 +583,7 @@ cmd_sim__exit() {
 
   if [ -z "$last_row" ]; then
     warn "No prior ENTER event — attempting from today's assignment"
-    last_row=$(psql "$DATABASE_URL" -t -A -c "
+    last_row=$(sb_psql "$DATABASE_URL" -t -A -c "
       SELECT
         CASE WHEN ta.parcel_id IS NOT NULL THEN 'parcel' ELSE 'deposit' END,
         COALESCE(ta.parcel_id::text, ta.destination_id::text, ''),
@@ -615,7 +615,7 @@ cmd_sim__exit() {
   local op_expr
   op_expr=$([ -n "$SIM_OPERATOR_ID" ] && echo "'$SIM_OPERATOR_ID'::uuid" \
     || echo "(SELECT id FROM users WHERE role='admin' LIMIT 1)")
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     INSERT INTO machine_location_events
       (machine_id, operator_id, lat, lon, accuracy_m, recorded_at)
     VALUES ('$SIM_MACHINE_ID'::uuid, $op_expr, 0.0, 0.0, 5.0, now());" \
@@ -625,7 +625,7 @@ cmd_sim__exit() {
   # 2. Insert geofence EXIT event
   local assign_expr
   assign_expr=$([ -n "$assignment_id" ] && echo "'$assignment_id'::uuid" || echo "NULL")
-  psql "$DATABASE_URL" -c "
+  sb_psql "$DATABASE_URL" -c "
     INSERT INTO geofence_events
       (machine_id, assignment_id, geofence_type, geofence_id, event_type, lat, lon)
     VALUES (
@@ -717,7 +717,7 @@ cmd_sim__notif() {
   pat=$(_sim_sanitize "$pattern")
 
   local uid email token_count
-  uid=$(psql "$DATABASE_URL" -t -A -c "
+  uid=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT id FROM users
     WHERE deleted_at IS NULL
       AND (email ILIKE '$pat' OR username ILIKE '$pat')
@@ -727,9 +727,9 @@ cmd_sim__notif() {
     error "No user matched: $pattern"; exit 1
   fi
 
-  email=$(psql "$DATABASE_URL" -t -A -c "
+  email=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT email FROM users WHERE id='$uid'::uuid LIMIT 1;" 2>/dev/null | tr -d '[:space:]') || true
-  token_count=$(psql "$DATABASE_URL" -t -A -c "
+  token_count=$(sb_psql "$DATABASE_URL" -t -A -c "
     SELECT count(*)::text FROM device_push_tokens
     WHERE user_id='$uid'::uuid AND is_active=true;" 2>/dev/null | tr -d '[:space:]') || true
 
@@ -775,7 +775,7 @@ cmd_sim__alert() {
   description="Simulated $category/$severity alert injected by sim-alert at $ts for QA testing."
 
   local alert_id
-  alert_id=$(psql "$DATABASE_URL" -t -A -c "
+  alert_id=$(sb_psql "$DATABASE_URL" -t -A -c "
     INSERT INTO alerts (id, category, severity, title, description, machine_id, created_at, updated_at)
     VALUES (gen_random_uuid(),'$category','$severity','$title','$description',
             '$SIM_MACHINE_ID'::uuid, now(), now())

@@ -367,7 +367,7 @@ mock_first_admin_id_from_db() {
     return 0
   fi
   require_cmd psql
-  psql "$DATABASE_URL" -t -A -c "\
+  sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT id FROM users
     WHERE role = 'admin' AND deleted_at IS NULL
     LIMIT 1;
@@ -497,3 +497,11 @@ _mobile_resolve_android_home() {
   done
   return 1
 }
+
+# ---------------------------------------------------------------------------
+# psql fără parola în argv (`sb_psql "$DATABASE_URL" ...`) — vezi scripts/_pg-url.sh.
+# Folosește `sb_psql` în loc de `sb_psql "$DATABASE_URL"`: parola URL-ului nu apare în
+# `ps` / /proc/<pid>/cmdline pentru alte conturi locale.
+# ---------------------------------------------------------------------------
+# shellcheck source=scripts/_pg-url.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_pg-url.sh"

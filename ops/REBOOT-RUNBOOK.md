@@ -78,7 +78,7 @@ Nu opri manual containerele/stack-ul înainte (`strawboss.sh stop` șterge stack
 | nginx `Restarting`/`Exited (1)` | config greșit în `nginx/conf.d` (bind-mount live) | `docker logs strawboss-nginx-1 --tail 30`; repară fișierul numit în eroare; `docker start strawboss-nginx-1` |
 | `nginx: [emerg] host not found in upstream` | un `proxy_pass` fără variabilă către un serviciu încă pornit | așteaptă serviciul (sau pornește-l), apoi `docker start strawboss-nginx-1` |
 | API 502/504, admin ok | backend încă nu e `healthy` | `docker service ps strawboss-app_strawboss-backend`; vezi healthcheck-ul `/api/v1/health/live` |
-| Backend `unhealthy` după un deploy | imagine fără `/health/live` | `./strawboss.sh stack:rollback backend` (vezi nota din `docker-stack.yml`) |
+| Backend `unhealthy` după un deploy | healthcheck-ul cere `/api/v1/health/live` SAU `/api/v1/health` (ambele eșuează: procesul nu răspunde deloc) | `docker service ps strawboss-app_strawboss-backend --no-trunc`, `docker service logs`; `./strawboss.sh stack:rollback backend` dacă nu se repară |
 | Doar unele site-uri externe nu răspund | stack-ul lor Swarm încă pornește | nu e al StrawBoss; așteaptă / verifică `docker service ls` |
 
 ## Exercițiu

@@ -88,15 +88,17 @@ services:
       - /srv/apps/Strawboss/uploads:/app/uploads
       - /srv/apps/Strawboss/strawboss-e8de9-firebase-adminsdk-fbsvc-825c42790e.json:/app/firebase-sa.json:ro
     healthcheck:
-      # /health/live (F01), added by the B2 backend package: static and LOCAL to the replica
+      # /health/live (F01) is added by the B2 backend package: static and LOCAL to the replica
       # — it must never depend on the DB/Redis/JWKS, or one dependency blip would mark BOTH
       # replicas unhealthy and Swarm would restart them together.
-      # DEPLOY ORDER: the image must already contain /health/live. This file is always deployed
-      # together with a freshly built image (`./strawboss.sh prod`), but do NOT `docker stack
-      # deploy` this file with an OLDER IMAGE_TAG (the old image answers 404 -> unhealthy ->
-      # auto-rollback). `docker service rollback` is unaffected (it restores the previous spec).
-      # Pins 127.0.0.1 (not localhost): busybox wget may try ::1 first, Fastify binds IPv4.
-      test: ['CMD', 'wget', '--spider', '-q', 'http://127.0.0.1:3001/api/v1/health/live']
+      # TOLERANT ON PURPOSE: an image built BEFORE B2 has no /health/live (404). Without the
+      # `||` fallback to /health, merging/deploying this file ahead of B2 (or with an older
+      # IMAGE_TAG) would make every new task unhealthy -> auto-rollback. With the fallback the
+      # task is healthy if EITHER route answers, so /health/live (local, no dependencies) still
+      # decides as soon as the image has it. Once B2 is live on every replica the fallback can
+      # be dropped. Pins 127.0.0.1 (not localhost): busybox wget may try ::1 first, Fastify
+      # binds IPv4.
+      test: ['CMD-SHELL', 'wget --spider -q http://127.0.0.1:3001/api/v1/health/live || wget --spider -q http://127.0.0.1:3001/api/v1/health']
       interval: 10s
       timeout: 5s
       retries: 3
@@ -208,6 +210,12 @@ services:
       replicas: 1
       placement:
         max_replicas_per_node: 1
+      # NO update_config on purpose: Swarm's default is stop-first, so ANY change to this service
+      # spec (the first deploy of this file adds REDISCLI_AUTH + the healthcheck + logging) restarts
+      # Redis and leaves it unavailable for a few seconds (BullMQ/ioredis in both backends reconnect
+      # on their own; scheduled jobs in that window run late). start-first is NOT an option: one
+      # process must own the `redis-data` volume. So: deploy changes to this service in a quiet
+      # window (ops/README.md, section 4), with `./strawboss.sh monitor:maintenance 20` active.
       restart_policy:
         condition: any
 

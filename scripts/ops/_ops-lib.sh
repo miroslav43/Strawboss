@@ -19,6 +19,17 @@ OPS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STRAWBOSS_ROOT="${STRAWBOSS_ROOT:-$(cd "$OPS_LIB_DIR/../.." && pwd)}"
 STRAWBOSS_ENV_FILE="${STRAWBOSS_ENV_FILE:-$STRAWBOSS_ROOT/.env}"
 export STRAWBOSS_ROOT
+# Copia deținută de root (/usr/local/lib/strawboss, vezi `ops:install-timers`) NU e repo-ul:
+# fără STRAWBOSS_ROOT explicit, rădăcina derivată ar fi greșită (am citi .env-ul altcuiva /
+# am salva calea greșită). Mai bine oprim aici decât să rulăm pe o rădăcină falsă.
+if [ ! -f "$STRAWBOSS_ROOT/docker-stack.yml" ]; then
+  printf '%s\n' "EROARE: STRAWBOSS_ROOT=$STRAWBOSS_ROOT nu e rădăcina repo-ului StrawBoss (lipsește docker-stack.yml). Exportă STRAWBOSS_ROOT=/srv/apps/Strawboss." >&2
+  exit 2
+fi
+
+# psql fără parola în argv: sb_pg_prepare / sb_psql (scripts/_pg-url.sh).
+# shellcheck source=scripts/_pg-url.sh
+source "$OPS_LIB_DIR/../_pg-url.sh"
 
 ops_log()  { printf '%s [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${OPS_TAG:-ops}" "$*" >&2; }
 ops_die()  { ops_log "EROARE: $*"; exit "${2:-1}"; }

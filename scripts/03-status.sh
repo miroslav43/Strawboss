@@ -153,7 +153,7 @@ cmd_health() {
     # shellcheck disable=SC1091
     source "$STRAWBOSS_ROOT/.env" 2>/dev/null || true
     if [ -n "${DATABASE_URL:-}" ] && command -v psql &>/dev/null; then
-      if psql "$DATABASE_URL" -c "SELECT 1" &>/dev/null; then
+      if sb_psql "$DATABASE_URL" -c "SELECT 1" &>/dev/null; then
         _ok "Database" "${DIM}connected${NC}"
         pass=$(( pass + 1 ))
       else

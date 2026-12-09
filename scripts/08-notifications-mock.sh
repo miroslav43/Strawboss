@@ -13,7 +13,7 @@ cmd_notif__lookup() {
   require_cmd psql
   local pattern="${1:-"%dmaletici%"}"
   header "User match (email ILIKE or username ILIKE $pattern)"
-  psql "$DATABASE_URL" -c "\
+  sb_psql "$DATABASE_URL" -c "\
     SELECT id, email, COALESCE(username, '') AS username, role
     FROM users
     WHERE deleted_at IS NULL
@@ -22,7 +22,7 @@ cmd_notif__lookup() {
   "
 
   local uid
-  uid=$(psql "$DATABASE_URL" -t -A -c "\
+  uid=$(sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT id FROM users
     WHERE deleted_at IS NULL
       AND (email ILIKE '$pattern' OR username ILIKE '$pattern')
@@ -35,7 +35,7 @@ cmd_notif__lookup() {
   fi
 
   header "device_push_tokens for $uid"
-  psql "$DATABASE_URL" -c "\
+  sb_psql "$DATABASE_URL" -c "\
     SELECT id, user_id, platform, is_active,
            left(token, 36) || '...' AS token_prefix,
            to_char(updated_at, 'YYYY-MM-DD HH24:MI') AS updated
@@ -45,7 +45,7 @@ cmd_notif__lookup() {
   "
 
   local n
-  n=$(psql "$DATABASE_URL" -t -A -c "\
+  n=$(sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT count(*)::text FROM device_push_tokens
     WHERE user_id = '$uid'::uuid AND is_active = true;
   " | tr -d '[:space:]')
@@ -97,7 +97,7 @@ cmd_notif__broadcast() {
   api_base="${api_base%/}"
 
   local target_uid
-  target_uid=$(psql "$DATABASE_URL" -t -A -c "\
+  target_uid=$(sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT id FROM users
     WHERE deleted_at IS NULL
       AND (email ILIKE '$pattern' OR username ILIKE '$pattern')
@@ -110,7 +110,7 @@ cmd_notif__broadcast() {
   fi
 
   local admin_id
-  admin_id=$(psql "$DATABASE_URL" -t -A -c "\
+  admin_id=$(sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT id FROM users
     WHERE role = 'admin' AND deleted_at IS NULL
     LIMIT 1;
@@ -193,7 +193,7 @@ cmd_notif__simulate__truck() {
   api_base="${api_base%/}"
 
   local target_uid
-  target_uid=$(psql "$DATABASE_URL" -t -A -c "\
+  target_uid=$(sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT id FROM users
     WHERE deleted_at IS NULL
       AND (email ILIKE '$pattern' OR username ILIKE '$pattern')
@@ -206,7 +206,7 @@ cmd_notif__simulate__truck() {
   fi
 
   local admin_id
-  admin_id=$(psql "$DATABASE_URL" -t -A -c "\
+  admin_id=$(sb_psql "$DATABASE_URL" -t -A -c "\
     SELECT id FROM users
     WHERE role = 'admin' AND deleted_at IS NULL
     LIMIT 1;

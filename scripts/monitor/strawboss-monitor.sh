@@ -372,9 +372,24 @@ check_nginx_rate() {
   case "$since" in ''|*[!0-9]*) since=$((NOW - 60)) ;; esac
   if [ $((NOW - since)) -gt 300 ]; then since=$((NOW - 60)); fi
   if [ "$since" -ge "$NOW" ]; then return 0; fi
-  if ! logs="$(docker logs --since "$since" --until "$NOW" "$NGINX_CONTAINER" 2>&1)"; then
+  # BORNĂ: `docker logs --since` fără --tail citește TOT fișierul json-file (pe VM,
+  # logul nginx nerotit are ~1 GB: 40-60 s pe interogare). Cu --tail daemonul caută de la
+  # coadă (0,15 s). 20000 de linii e mult peste traficul unui minut; `timeout` plafonează
+  # oricum durata, ca rulările să nu se suprapună (ops_lock le-ar sări, deci 5xx-ul n-ar
+  # mai fi verificat la timp).
+  local rc=0
+  logs="$(timeout 20 docker logs --tail 20000 --since "$since" --until "$NOW" "$NGINX_CONTAINER" 2>&1)" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    # Fereastra se sare (ultima oră rămâne neatinsă; `since` rămâne în urmă, max 300 s), dar
+    # un daemon care nu răspunde la `docker logs` în 20 s ORBEȘTE verificarea de 5xx: apare ca
+    # problemă proprie (alertă după MONITOR_FAIL_THRESHOLD rulări consecutive).
+    ops_log "docker logs a depășit 20 s pe $NGINX_CONTAINER — sar peste fereastra asta (daemon încărcat?)"
+    record nginx-logs "Citirea logului nginx (rata de 5xx)" fail "docker logs a depășit 20 s — verificarea de 5xx nu rulează"
+    return 0
+  elif [ "$rc" -ne 0 ]; then
     return 0   # container absent: îl raportează check_nginx_container
   fi
+  record nginx-logs "Citirea logului nginx (rata de 5xx)" ok
   counts="$(printf '%s\n' "$logs" | awk -v hosts="$NGINX_HOSTS" '
     BEGIN { c = split(hosts, h, " "); for (i = 1; i <= c; i++) okh[h[i]] = 1 }
     /^[0-9a-fA-F:.]+ - / {                       # doar linii de acces (nu error_log)
@@ -450,7 +465,9 @@ check_database() {
   if ! ops_have psql; then
     record db-config "Verificări zilnice pe baza de date" fail "psql nu e instalat pe VM" 1; return
   fi
-  out="$(PGCONNECT_TIMEOUT=10 timeout 60 psql "$url" -X -A -t -q -v ON_ERROR_STOP=1 -F '|' 2>&1 <<'SQL'
+  # Parola din DATABASE_URL NU trece prin argv (ps / /proc/<pid>/cmdline sunt lizibile de
+  # alte conturi locale): sb_pg_prepare o mută în PGPASSWORD, doar în subshell-ul $( ).
+  out="$(sb_pg_prepare "$url"; PGCONNECT_TIMEOUT=10 timeout 60 psql "$SB_PG_URL" -X -A -t -q -v ON_ERROR_STOP=1 -F '|' 2>&1 <<'SQL'
 SET application_name = 'strawboss-monitor';
 SET default_transaction_read_only = on;
 BEGIN READ ONLY;

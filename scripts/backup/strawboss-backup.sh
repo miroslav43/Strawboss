@@ -217,10 +217,15 @@ do_backup() {
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then fail "restic backup a întors codul $rc"; fi
   if [ "$DRY" = "1" ]; then ops_log "dry-run încheiat"; return 0; fi
 
-  snap="$(restic snapshots --latest 1 --tag strawboss --json 2>/dev/null | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -n 1)"
+  snap="$(restic snapshots --latest 1 --group-by host,tags --tag strawboss --json 2>/dev/null | sed -n 's/.*"short_id":"\([0-9a-f]*\)".*/\1/p' | tail -n 1)"
 
   ops_log "aplic retenția: 7 zilnice / 4 săptămânale / 6 lunare"
-  restic forget --tag strawboss --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune \
+  # --group-by host,tags: implicit `host,paths` ar face câte un grup per combinație de
+  # căi, iar lista de căi se schimbă (un .env.* nou, SA mutat, dump.rdb sau keystore
+  # lipsă/apărut). Grupul vechi nu mai primește snapshot-uri noi și și-ar păstra
+  # 7+4+6 la nesfârșit -> repo-ul n-ar mai fi mărginit. Toate snapshot-urile noastre au
+  # același host și tag, deci formează UN singur grup, oricum ar varia căile.
+  restic forget --tag strawboss --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune \
     || { out="forget --prune a eșuat"; ops_log "$out"; rc=9; }
 
   # Verificare săptămânală (duminica): metadate + un subset rotativ de 1/12 din date,

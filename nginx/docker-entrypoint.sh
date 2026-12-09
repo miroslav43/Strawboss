@@ -7,8 +7,13 @@
 
 set -e
 
-# All domains that need an SSL block in nginx conf (need self-signed placeholder at startup)
-DOMAINS="nortiauno.com licenta.scoala-ai.ro"
+# Domains whose vhost lives in THIS repo's nginx/conf.d AND may start before its first real
+# certificate (needs a self-signed placeholder so nginx can start). Only nortiauno.com: the
+# other vhosts get their certificates from their own deploy.sh / certbot procedure, and
+# licenta.scoala-ai.ro has no vhost at all anymore (F60) - a 1-day self-signed placeholder
+# created at EVERY start for a dead name pollutes the letsencrypt volume and can get in the way
+# of a later certbot issuance for that name (an unmanaged live/<name> directory is already there).
+DOMAINS="nortiauno.com"
 
 for DOMAIN in $DOMAINS; do
   CERT_DIR=/etc/letsencrypt/live/$DOMAIN

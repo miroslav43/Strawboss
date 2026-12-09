@@ -33,7 +33,7 @@ cmd_fleet__tailscale__sync() {
   fi
   # tailscale-sync.mjs emits ONE atomic UPDATE (N03); ON_ERROR_STOP makes a failed
   # statement a non-zero exit instead of a silent "synced".
-  printf '%s' "$sql" | psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1
+  printf '%s' "$sql" | sb_psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1
   success "Tailscale status synced to devices table."
 }
 
@@ -69,7 +69,7 @@ cmd_fleet__tunnel() {
 
   # Primary: the tailnet IP the host sync wrote into the DB (keyed by sanitized hostname).
   local ip
-  ip=$(psql "$DATABASE_URL" -t -A -c \
+  ip=$(sb_psql "$DATABASE_URL" -t -A -c \
     "SELECT tailscale_ip FROM devices WHERE tailscale_hostname = '$host' AND deleted_at IS NULL AND tailscale_ip IS NOT NULL ORDER BY tailscale_last_seen DESC NULLS LAST LIMIT 1" 2>/dev/null | tr -d '[:space:]')
 
   # Fallback: live `tailscale status` matched on the hostname.
@@ -113,7 +113,7 @@ cmd_fleet__status() {
   require_cmd psql
   _load_env
   [ -n "${DATABASE_URL:-}" ] || { error "DATABASE_URL not set in .env"; exit 1; }
-  psql "$DATABASE_URL" -P pager=off -c "
+  sb_psql "$DATABASE_URL" -P pager=off -c "
     SELECT COALESCE(name, '(no nickname)')                       AS phone,
            CASE WHEN tailscale_online THEN 'ONLINE' ELSE 'off' END AS tailscale,
            tailscale_desired                                      AS desired,

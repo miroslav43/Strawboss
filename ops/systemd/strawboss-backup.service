@@ -15,7 +15,11 @@ User=root
 WorkingDirectory=/srv/apps/Strawboss
 Environment=STRAWBOSS_ROOT=/srv/apps/Strawboss
 Environment=RESTIC_CACHE_DIR=/var/cache/restic
-ExecStart=/srv/apps/Strawboss/scripts/backup/strawboss-backup.sh
+# Rulează dintr-o copie deținută de root (/usr/local/lib/strawboss), NU din repo: repo-ul e al lui
+# miro și e montat (același uid 1000) în n8n; cine ar putea scrie în scripts/ ar deveni root la
+# următoarea rulare. Copia o face `./strawboss.sh ops:install-timers backup` — refă-o după orice
+# modificare a scripturilor din scripts/backup, scripts/ops sau scripts/_pg-url.sh.
+ExecStart=/usr/local/lib/strawboss/scripts/backup/strawboss-backup.sh
 # Prima rulare (uploads/ ~ câțiva GB) poate dura; cele următoare sunt incrementale.
 TimeoutStartSec=4h
 Nice=19

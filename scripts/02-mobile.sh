@@ -208,7 +208,7 @@ _mobile_register_release() {
   # Insert (idempotent on version_code) + prune to newest 10 in one session. psql `:'var'`
   # interpolation safely quotes the changelog (which may contain arbitrary commit text).
   local pruned
-  pruned=$(psql "$DATABASE_URL" -X -A -t -q \
+  pruned=$(sb_psql "$DATABASE_URL" -X -A -t -q \
     -v version="$version" \
     -v vcode="$version_code" \
     -v apk_key="$apk_key" \

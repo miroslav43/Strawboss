@@ -138,26 +138,34 @@ _ensure_swarm() {
 # `:latest`), and `:latest` is re-pointed only AFTER the rollout converged.
 # ---------------------------------------------------------------------------
 
-# Paths whose untracked files end up INSIDE the images (build inputs). Untracked
-# files elsewhere (PDFs, scratch notes) are ignored; tracked changes ANYWHERE count.
+# Paths that end up INSIDE the images (build inputs: what the Dockerfiles COPY, plus the
+# Dockerfiles themselves). BOTH the dirty check and the build fingerprint look ONLY at
+# these. Anything else in the shared tree - docs, notes, PDFs, an edit by a concurrent
+# session or a commit by the auto-commit routine - never enters an image, so it must
+# neither block `prod` nor abort a multi-minute build (and throw the images away).
 _BUILD_INPUT_PATHS=(apps/admin-web packages backend Dockerfile.backend Dockerfile.admin
                     package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json
                     tsconfig.json turbo.json .npmrc)
 
-# Prints one line per dirty entry (empty output = clean).
+# Prints one line per dirty build-input entry (empty output = clean): tracked changes
+# (modified/deleted/staged) and untracked, non-ignored files under the build inputs.
 _git_dirty_entries() {
-  git -C "$STRAWBOSS_ROOT" status --porcelain --untracked-files=no 2>/dev/null
+  git -C "$STRAWBOSS_ROOT" status --porcelain --untracked-files=no -- "${_BUILD_INPUT_PATHS[@]}" 2>/dev/null
   git -C "$STRAWBOSS_ROOT" ls-files --others --exclude-standard -- "${_BUILD_INPUT_PATHS[@]}" 2>/dev/null \
     | sed 's/^/?? /'
 }
 
-# HEAD sha + a hash of the dirty entries: detects the tree moving during a build
-# (the auto-commit routine, or an editor, can change it while docker builds).
+# Hash of (the build-input tree entries AT HEAD) + (the dirty build-input entries):
+# detects a build input moving during a build (an editor, or a commit that touches the
+# inputs, while docker builds). A commit that touches only docs changes HEAD but not this
+# fingerprint, so it no longer aborts a deploy. `ls-tree` (not `rev-parse HEAD:<path>`)
+# because some listed paths (tsconfig.json, .npmrc) may not exist at HEAD.
 _git_fingerprint() {
-  local head dirty
-  head="$(git -C "$STRAWBOSS_ROOT" rev-parse HEAD 2>/dev/null)" || return 1
-  dirty="$(_git_dirty_entries | LC_ALL=C sort | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')"
-  echo "$head:$dirty"
+  local inputs dirty
+  inputs="$(git -C "$STRAWBOSS_ROOT" ls-tree HEAD -- "${_BUILD_INPUT_PATHS[@]}" 2>/dev/null)" || return 1
+  [ -n "$inputs" ] || return 1
+  dirty="$(_git_dirty_entries | LC_ALL=C sort)"
+  printf '%s\n--\n%s\n' "$inputs" "$dirty" | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}'
 }
 
 # Decide the image tag; refuses a dirty tree. Sets STRAWBOSS_IMAGE_TAG and
@@ -172,7 +180,7 @@ _resolve_image_tag() {
   STRAWBOSS_TAG_DIRTY=0
   if [ -n "$dirty" ]; then
     if [ "$allow" != "allow" ]; then
-      error "Working tree is DIRTY — refusing to build a production image tagged with the sha of HEAD ($sha)."
+      error "Build inputs are DIRTY — refusing to build a production image tagged with the sha of HEAD ($sha)."
       echo "$dirty" | head -n 15 | sed 's/^/      /' >&2
       [ "$(echo "$dirty" | wc -l | tr -d ' ')" -le 15 ] || echo "      ... ($(echo "$dirty" | wc -l | tr -d ' ') entries)" >&2
       error "Commit (or stash) first, so the tag matches the code. To deploy anyway: ./strawboss.sh prod --allow-dirty"
@@ -205,7 +213,7 @@ _build_prod_images() {
     # The tree moved while docker was building: the images may contain files that are not
     # in the commit this tag names. Drop the tags so a mislabelled image cannot be deployed.
     docker rmi "strawboss-backend:$tag" "strawboss-admin:$tag" >/dev/null 2>&1 || true
-    error "The git tree changed DURING the build (HEAD or working files moved). Images discarded — re-run."
+    error "A build input changed DURING the build (files under: ${_BUILD_INPUT_PATHS[*]}). Images discarded — re-run."
     return 1
   fi
   success "Images built: strawboss-backend:$tag, strawboss-admin:$tag"

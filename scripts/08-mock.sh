@@ -35,7 +35,7 @@ _mock_resolve_recipient_user_id() {
       return 1
     fi
     local u_env
-    u_env=$(psql "$DATABASE_URL" -t -A -c "\
+    u_env=$(sb_psql "$DATABASE_URL" -t -A -c "\
       SELECT id FROM users
       WHERE deleted_at IS NULL
         AND (email ILIKE '$pattern' OR username ILIKE '$pattern')
@@ -57,7 +57,7 @@ _mock_resolve_recipient_user_id() {
         return 1
       fi
       local u_pat
-      u_pat=$(psql "$DATABASE_URL" -t -A -c "\
+      u_pat=$(sb_psql "$DATABASE_URL" -t -A -c "\
         SELECT id FROM users
         WHERE deleted_at IS NULL
           AND (email ILIKE '$alias_or_pattern' OR username ILIKE '$alias_or_pattern')

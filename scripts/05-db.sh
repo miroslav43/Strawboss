@@ -23,7 +23,11 @@
 # has the app schema but an empty ledger (it would re-apply 00001..00101). Baseline
 # marks files up to a number as applied WITHOUT running them:
 #     ./strawboss.sh db:baseline 00101      # prod / any DB already at 00101
-#     ./strawboss.sh db:verify              # pending + checksum drift
+#     ./strawboss.sh db:verify              # pending + checksum drift + key objects
+# Baseline first runs a READ-ONLY probe of key objects created by the latest migrations
+# (see _DB_PROBE_OBJECTS) and refuses if one is missing (--ignore-missing overrides):
+# the old runner printed "ok" for rolled-back files, so "applied" is otherwise only an
+# assumption. The probe is partial; db:verify repeats it up to the ledger's last number.
 #     ./strawboss.sh db:migrate             # applies 00102 and later, once each
 # A fresh/empty database needs no baseline: `db:migrate` applies everything.
 #
@@ -43,7 +47,7 @@
 
 _DB_LEDGER_TMP=""
 
-_db_psql() { psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 "$@"; }
+_db_psql() { sb_psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 "$@"; }
 
 _db_require() {
   # return (not exit) so `setup` can carry on when psql is missing, as it always did
@@ -121,6 +125,85 @@ _db_record_sql() { # filename checksum [update|keep]
   else
     printf "INSERT INTO public.schema_migrations (filename, checksum) VALUES ('%s', '%s') ON CONFLICT (filename) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = now();" "$1" "$2"
   fi
+}
+
+# ----------------------------------------------------------------------------
+# Key-object probe (F59). The ledger only proves which FILES were recorded; it cannot
+# tell whether a file's objects really exist. The old runner printed "ok" even for
+# files that rolled back, so a baseline ("these files are applied") is an assumption.
+# This read-only probe checks a CURATED list of objects created by the latest
+# migrations (tables, columns, functions, indexes) so that assumption is tested where
+# it matters most. Format: "NUMBER kind object" (column = table.column). Extend it
+# when a migration adds something important; it only checks entries <= the number
+# being baselined/verified. It is PARTIAL by design — never read "all present" as
+# "every migration up to N is applied". Do NOT list objects a later migration may
+# drop or rename (e.g. indexes under review in an index-hygiene migration).
+# ----------------------------------------------------------------------------
+_DB_PROBE_OBJECTS=(
+  "00077 column beneficiaries.email"
+  "00078 column trips.delivered_bale_count"
+  "00081 table machine_last_positions"
+  "00081 function upsert_machine_last_position"
+  "00082 index idx_trips_org_sync"
+  "00084 index idx_trips_org_aux_created"
+  "00085 function delivery_destinations_propagate_to_trips"
+  "00086 index trips_trip_number_org_key"
+  "00087 table transporter_beneficiaries"
+  "00087 column trip_requests.created_by_user_id"
+  "00088 table beneficiary_order_settings"
+  "00088 column trip_requests.comanda_order_no"
+  "00089 table geocode_cache"
+  "00090 column trip_requests.source_parcel_id"
+  "00093 table organization_feature_changes"
+  "00093 column organizations.feature_overrides"
+  "00094 column bale_loads.location_unverified"
+  "00096 column trips.depot_unload_started_at"
+  "00097 column machine_location_events.source"
+  "00098 table organization_seasons"
+  "00098 column organizations.active_season_year"
+  "00099 column beneficiaries.locale"
+  "00100 table meteo_moisture_readings"
+  "00100 table meteo_straw_snapshots"
+  "00101 table meteo_climate_normals"
+  "00101 table meteo_alerts"
+  "00101 column meteo_org_settings.alert_lookahead_h"
+)
+
+# Probe entries (as "mig kind obj" lines) whose migration number is <= $1.
+_db_probe_entries() {
+  local upto="$1" e mig kind obj
+  for e in "${_DB_PROBE_OBJECTS[@]}"; do
+    read -r mig kind obj <<<"$e"
+    [ $((10#$mig)) -le "$upto" ] || continue
+    case "$mig$kind$obj" in *[!A-Za-z0-9_.]*) continue ;; esac   # constants only; belt and braces
+    echo "$mig $kind $obj"
+  done
+}
+
+# Prints one "NUMBER kind object" line per MISSING object (empty = all present).
+# Non-zero if the probe query itself could not run (then nothing is verified).
+_db_probe_missing() {
+  local upto="$1" values="" mig kind obj
+  while read -r mig kind obj; do
+    [ -n "$mig" ] || continue
+    values="$values${values:+,}('$mig','$kind','$obj')"
+  done < <(_db_probe_entries "$upto")
+  [ -n "$values" ] || return 0
+  _db_psql -At -c "
+SELECT v.mig || ' ' || v.kind || ' ' || v.obj
+  FROM (VALUES $values) AS v(mig, kind, obj)
+ WHERE NOT (CASE v.kind
+              WHEN 'table'    THEN to_regclass('public.' || v.obj) IS NOT NULL
+              WHEN 'index'    THEN to_regclass('public.' || v.obj) IS NOT NULL
+              WHEN 'function' THEN EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                                            WHERE n.nspname = 'public' AND p.proname = v.obj)
+              WHEN 'column'   THEN EXISTS (SELECT 1 FROM information_schema.columns c
+                                            WHERE c.table_schema = 'public'
+                                              AND c.table_name  = split_part(v.obj, '.', 1)
+                                              AND c.column_name = split_part(v.obj, '.', 2))
+              ELSE false
+            END)
+ ORDER BY 1"
 }
 
 # Apply one file. Prints psql output on failure. Returns non-zero on failure.
@@ -211,13 +294,14 @@ cmd_db__migrate() {
   _db_migrate_all "$@"
 }
 
-# @cmd db:baseline "Mark migrations up to NUMBER as applied WITHOUT running them (prod: db:baseline 00101) [--yes]"
+# @cmd db:baseline "Mark migrations up to NUMBER as applied WITHOUT running them, after a read-only key-object probe (prod: db:baseline 00101) [--yes] [--ignore-missing]"
 cmd_db__baseline() {
   header "Migration Baseline"
-  local upto="" yes=0 arg usage="Usage: ./strawboss.sh db:baseline <number> [--yes]   e.g. db:baseline 00101"
+  local upto="" yes=0 ignore_missing=0 arg usage="Usage: ./strawboss.sh db:baseline <number> [--yes] [--ignore-missing]   e.g. db:baseline 00101"
   for arg in "$@"; do
     case "$arg" in
       --yes|-y) yes=1 ;;
+      --ignore-missing) ignore_missing=1 ;;
       ''|*[!0-9]*) error "$usage"; return 1 ;;
       *) upto=$((10#$arg)) ;;
     esac
@@ -241,6 +325,30 @@ cmd_db__baseline() {
   info "Target: $(_db_target)"
   info "Will mark $count migration file(s) as APPLIED (not run), up to ${last}."
   info "Files already in the ledger are left untouched (ON CONFLICT DO NOTHING)."
+
+  # Read-only probe: do the key objects of the claimed migrations really exist?
+  local probed missing
+  probed="$(_db_probe_entries "$upto" | wc -l | tr -d ' ')"
+  info "Checking $probed key object(s) of migrations <= $upto against the database (read-only)..."
+  if ! missing="$(_db_probe_missing "$upto")"; then
+    error "The object probe could not run (no connection / no permission) — nothing was verified. Baseline NOT recorded."
+    return 1
+  fi
+  if [ -n "$missing" ]; then
+    error "These objects from migrations <= $upto are MISSING in the database (a file that rolled back, or never ran):"
+    echo "$missing" | sed 's/^/      /'
+    if [ "$ignore_missing" -ne 1 ]; then
+      error "Refusing to baseline over them: baselined files are never re-applied, so the gap would be hidden for good."
+      error "Apply the missing migration(s) by hand first, or — only if the object was removed on purpose — re-run with --ignore-missing."
+      return 1
+    fi
+    warn "--ignore-missing: baselining ANYWAY, the objects above stay missing."
+  elif [ "$probed" -gt 0 ]; then
+    success "All $probed probed objects are present."
+  fi
+  warn "UNVERIFIED ASSUMPTION: the probe is PARTIAL ($probed curated objects). Baseline records every file up to $last as"
+  warn "applied WITHOUT running or inspecting it; the old runner printed \"ok\" for rolled-back files, so anything not probed is assumed."
+  warn "A baselined file is never re-applied, and db:verify only compares checksums + the same probe."
   if [ "$yes" -ne 1 ]; then
     if [ ! -t 0 ]; then error "Not a terminal — pass --yes to confirm."; return 1; fi
     local reply
@@ -253,7 +361,7 @@ cmd_db__baseline() {
   success "Baselined $count file(s) up to $last. Next: ./strawboss.sh db:verify"
 }
 
-# @cmd db:verify "Show pending migrations + checksum drift vs the ledger (exit 1 if either)"
+# @cmd db:verify "Show pending migrations, checksum drift and missing key objects vs the ledger (exit 1 if any)"
 cmd_db__verify() {
   header "Migration Verify"
   _db_require || return 1
@@ -273,11 +381,16 @@ cmd_db__verify() {
       if [ "$recorded" != "$checksum" ]; then drift="$drift $name"; else ok=$((ok + 1)); fi
     fi
   done
+  local top=0 n probe_missing="" probe_rc=0
   while IFS=$'\t' read -r l _; do
     [ -n "$l" ] || continue
     [ -f "$STRAWBOSS_ROOT/supabase/migrations/$l" ] || missing="$missing $l"
+    n="$(_db_mig_number "$l")"
+    if [ -n "$n" ] && [ "$n" -gt "$top" ]; then top="$n"; fi
   done <"$_DB_LEDGER_TMP"
   _db_free_ledger
+  # Key-object probe up to the highest number the ledger claims (F59).
+  probe_missing="$(_db_probe_missing "$top")" || probe_rc=$?
 
   echo ""
   _ok "applied, checksum matches" "$ok"
@@ -296,6 +409,15 @@ cmd_db__verify() {
     _ok "checksum drift" "none"
   fi
   [ -z "$missing" ] || _warn "in ledger but file missing" "$missing"
+  if [ "$probe_rc" -ne 0 ]; then
+    _warn "key-object probe" "could not run — objects NOT verified"
+  elif [ -n "$probe_missing" ]; then
+    _fail "KEY OBJECTS MISSING (ledger says applied, database disagrees)" "$(echo "$probe_missing" | wc -l | tr -d ' ') object(s):"
+    echo "$probe_missing" | sed 's/^/        /'
+    rc=1
+  else
+    _ok "key objects (<= $top, $(_db_probe_entries "$top" | wc -l | tr -d ' ') probed)" "all present"
+  fi
   echo ""
   if [ "$rc" -eq 0 ]; then success "Ledger and files agree."; else error "Ledger and files disagree (see above)."; fi
   return "$rc"
@@ -306,7 +428,7 @@ cmd_db__seed() {
   header "Seeding Database"
   _load_env
   [ -n "${DATABASE_URL:-}" ] || { error "DATABASE_URL not set in .env"; exit 1; }
-  psql "$DATABASE_URL" -f "$STRAWBOSS_ROOT/supabase/seed.sql"
+  sb_psql "$DATABASE_URL" -f "$STRAWBOSS_ROOT/supabase/seed.sql"
   success "Database seeded."
 }
 
@@ -332,7 +454,7 @@ cmd_db__status() {
     return 1
   fi
 
-  if psql "$DATABASE_URL" -c "SELECT 1" &>/dev/null; then
+  if sb_psql "$DATABASE_URL" -c "SELECT 1" &>/dev/null; then
     _ok "Connection" "success"
   else
     _fail "Connection" "failed"
@@ -340,11 +462,11 @@ cmd_db__status() {
   fi
 
   local table_count user_count trip_count machine_count parcel_count
-  table_count=$(psql "$DATABASE_URL" -t -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'" 2>/dev/null | tr -d ' ')
-  user_count=$(psql "$DATABASE_URL" -t -c "SELECT count(*) FROM users WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
-  trip_count=$(psql "$DATABASE_URL" -t -c "SELECT count(*) FROM trips WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
-  machine_count=$(psql "$DATABASE_URL" -t -c "SELECT count(*) FROM machines WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
-  parcel_count=$(psql "$DATABASE_URL" -t -c "SELECT count(*) FROM parcels WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
+  table_count=$(sb_psql "$DATABASE_URL" -t -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'" 2>/dev/null | tr -d ' ')
+  user_count=$(sb_psql "$DATABASE_URL" -t -c "SELECT count(*) FROM users WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
+  trip_count=$(sb_psql "$DATABASE_URL" -t -c "SELECT count(*) FROM trips WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
+  machine_count=$(sb_psql "$DATABASE_URL" -t -c "SELECT count(*) FROM machines WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
+  parcel_count=$(sb_psql "$DATABASE_URL" -t -c "SELECT count(*) FROM parcels WHERE deleted_at IS NULL" 2>/dev/null | tr -d ' ')
 
   echo ""
   _info "Tables"    "${BOLD}${table_count:-?}${NC}"
@@ -356,7 +478,7 @@ cmd_db__status() {
   local migration_count ledger_count
   migration_count=$(find "$STRAWBOSS_ROOT/supabase/migrations" -name '*.sql' 2>/dev/null | wc -l | tr -d ' ')
   _info "Migration files" "${BOLD}$migration_count${NC}"
-  ledger_count=$(psql "$DATABASE_URL" -t -c "SELECT count(*) FROM public.schema_migrations" 2>/dev/null | tr -d ' ')
+  ledger_count=$(sb_psql "$DATABASE_URL" -t -c "SELECT count(*) FROM public.schema_migrations" 2>/dev/null | tr -d ' ')
   _info "Ledger (applied)" "${BOLD}${ledger_count:-none — run db:baseline on an existing DB}${NC}"
   echo ""
 }

@@ -11,7 +11,8 @@ User=root
 WorkingDirectory=/srv/apps/Strawboss
 Environment=STRAWBOSS_ROOT=/srv/apps/Strawboss
 Environment=RESTIC_CACHE_DIR=/var/cache/restic
-ExecStart=/srv/apps/Strawboss/scripts/backup/strawboss-restore-test.sh
+# Copia deținută de root, ca la strawboss-backup.service (nu scripturile din repo).
+ExecStart=/usr/local/lib/strawboss/scripts/backup/strawboss-restore-test.sh
 TimeoutStartSec=2h
 Nice=19
 IOSchedulingClass=idle
