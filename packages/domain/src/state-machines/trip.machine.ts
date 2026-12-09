@@ -85,6 +85,15 @@ type CancelEvent = {
   cancelledAt?: string;
 };
 
+// Auxiliary (one-time external truck) lifecycle only: `loaded -> completed` once
+// the arrival CMR has been uploaded (public link, or an admin/transporter upload)
+// or an admin force-completes it. Own-fleet trips never fire it — they go
+// through DEPART -> ... -> COMPLETE. The backend writes this transition as SQL
+// (TripsService), so it consults `getAvailableTransitions()` before doing so.
+type AuxCompleteEvent = {
+  type: 'AUX_COMPLETE';
+};
+
 type DisputeEvent = {
   type: 'DISPUTE';
 };
@@ -105,6 +114,7 @@ type TripEvent =
   | StartDepotUnloadEvent
   | ConfirmDeliveryAtDepotEvent
   | CompleteEvent
+  | AuxCompleteEvent
   | CancelEvent
   | DisputeEvent
   | ResolveDisputeEvent;
@@ -257,6 +267,12 @@ export const tripMachine = setup({
             destinationName: ({ context, event }) =>
               event.destinationName ?? context.destinationName,
             status: TripStatus.in_transit,
+          }),
+        },
+        AUX_COMPLETE: {
+          target: 'completed',
+          actions: assign({
+            status: TripStatus.completed,
           }),
         },
         CANCEL: {
@@ -458,7 +474,7 @@ export function createTripMachine(initialContext: Partial<TripMachineContext>) {
 const transitionMap: Record<string, string[]> = {
   [TripStatus.planned]: ['START_LOADING', 'REGISTER_LOAD', 'CANCEL'],
   [TripStatus.loading]: ['COMPLETE_LOADING', 'REGISTER_LOAD', 'CANCEL'],
-  [TripStatus.loaded]: ['DEPART', 'CANCEL'],
+  [TripStatus.loaded]: ['DEPART', 'AUX_COMPLETE', 'CANCEL'],
   [TripStatus.in_transit]: ['ARRIVE', 'START_DEPOT_UNLOAD', 'CONFIRM_DELIVERY_AT_DEPOT', 'CANCEL'],
   [TripStatus.arrived]: [
     'START_DELIVERY',
