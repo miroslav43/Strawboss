@@ -31,7 +31,9 @@ import java.util.TimeZone
  */
 object CheckinClient {
 
-    private data class SmsReport(val id: String, val status: String, val error: String?)
+    /** Server-side cap of `smsReports` per check-in (fleet.schema.ts). */
+    private const val MAX_SMS_REPORTS_PER_CHECKIN = 50
+
     private data class PendingSms(val id: String, val to: String, val body: String)
     private data class RemoteCommand(val id: String, val type: String)
     private data class CmdReport(val commandId: String, val status: String, val resultJson: String?, val error: String?)
@@ -43,13 +45,20 @@ object CheckinClient {
 
     /** One check-in cycle. Safe to call repeatedly from the service poll loop. */
     fun poll(context: Context, prefs: SharedPreferences, log: (String) -> Unit) {
-        val smsReports = loadSmsReports(prefs)
+        // A part result that never arrived (OEM swallowed the broadcast) is finalized as
+        // "sent" so the row does not sit claimed until the server's lease re-serves it.
+        val expired = SmsResults.expireStale(prefs, System.currentTimeMillis())
+        if (expired > 0) log("⚠ $expired SMS fără confirmare radio după 90 s — raportate ca trimise")
+
+        val smsReports = SmsResults.queued(prefs).take(MAX_SMS_REPORTS_PER_CHECKIN)
         val cmdReports = loadCmdReports(prefs)
 
         val resp = postCheckin(context, prefs, smsReports, cmdReports, log) ?: return // keep queues, retry
 
-        // Check-in succeeded → everything we sent has been applied server-side.
-        if (smsReports.isNotEmpty()) saveSmsReports(prefs, emptyList())
+        // Check-in succeeded → what we sent has been applied server-side. Remove exactly
+        // those reports by id: a result that landed WHILE the request was in flight stays
+        // queued for the next cycle instead of being wiped with the rest.
+        if (smsReports.isNotEmpty()) SmsResults.remove(prefs, smsReports.map { it.id }.toSet())
         if (cmdReports.isNotEmpty()) saveCmdReports(prefs, emptyList())
 
         resp.deviceTokenIssued?.let {
@@ -57,25 +66,26 @@ object CheckinClient {
             log("✓ Înregistrat la server (token primit)")
         }
 
-        // 1) Send each claimed SMS; queue its report for the next cycle.
-        if (resp.pendingSms.isNotEmpty()) {
-            val fresh = ArrayList<SmsReport>(resp.pendingSms.size)
-            for (sms in resp.pendingSms) {
-                if (!SmsSender.isValidPhone(sms.to)) {
-                    fresh += SmsReport(sms.id, "failed", "Invalid phone number")
-                    Prefs.incSmsFailed(prefs)
-                    log("✗ SMS ${sms.to}: număr invalid")
-                    continue
-                }
-                val (ok, err) = SmsSender.sendSms(context, sms.to, sms.body)
-                fresh += SmsReport(sms.id, if (ok) "sent" else "failed", if (ok) null else err)
-                if (ok) Prefs.incSmsSent(prefs) else {
-                    Prefs.incSmsFailed(prefs)
-                    Prefs.setLastError(prefs, "SMS ${sms.to}: $err")
-                }
-                log(if (ok) "✓ SMS → ${sms.to}" else "✗ SMS ${sms.to}: $err")
+        // 1) Send each claimed SMS. The outcome of every send (including an immediate
+        //    failure) is queued by SmsResults and reported on a later check-in.
+        for (sms in resp.pendingSms) {
+            if (SmsResults.isKnown(prefs, sms.id)) {
+                // Re-served by the server before our report landed — never send it twice.
+                log("↺ SMS ${sms.id.take(8)}: deja în lucru / raportat, nu-l retrimit")
+                continue
             }
-            saveSmsReports(prefs, fresh)
+            if (!SmsSender.isValidPhone(sms.to)) {
+                SmsResults.enqueue(prefs, SmsReport(sms.id, "failed", "Invalid phone number"))
+                Prefs.incSmsFailed(prefs)
+                Prefs.setLastError(prefs, "SMS ${sms.id.take(8)}: număr invalid")
+                log("✗ SMS ${sms.id.take(8)}: număr invalid")
+                continue
+            }
+            val (handed, err) = SmsSender.sendTracked(context, prefs, sms.id, sms.to, sms.body)
+            log(
+                if (err == null) "→ SMS ${sms.id.take(8)}: predat radioului ($handed parte/părți), aștept confirmarea"
+                else "✗ SMS ${sms.id.take(8)}: $err",
+            )
         }
 
         // 2) Execute remote-debug commands; queue their results for the next cycle.
@@ -148,6 +158,17 @@ object CheckinClient {
             put("localServerEnabled", Prefs.localServerEnabled(prefs))
             put("smsSent", Prefs.smsSentTotal(prefs))
             put("smsFailed", Prefs.smsFailedTotal(prefs))
+            put("smsInFlight", SmsResults.inFlightCount(prefs))
+            // Without READ_PHONE_STATE the affected Samsung build refuses UCS-2/multipart
+            // sends (SecurityException getGroupIdLevel1) — v1.4 falls back per part, but
+            // this tells the super-admin whether the grant is actually in place.
+            put(
+                "readPhoneStateGranted",
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context,
+                    "android.permission.READ_PHONE_STATE",
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED,
+            )
             put("lastError", Prefs.lastError(prefs) ?: JSONObject.NULL)
         }
     }
@@ -261,32 +282,8 @@ object CheckinClient {
 
     // ── Persisted queues (survive an app/OS kill between cycles) ────────────────
 
-    private fun loadSmsReports(prefs: SharedPreferences): List<SmsReport> {
-        val raw = prefs.getString(Prefs.KEY_PENDING_REPORTS, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                SmsReport(o.getString("id"), o.getString("status"), o.optString("error", "").ifBlank { null })
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun saveSmsReports(prefs: SharedPreferences, reports: List<SmsReport>) {
-        val arr = JSONArray()
-        for (r in reports) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", r.id)
-                    put("status", r.status)
-                    r.error?.let { put("error", it) }
-                },
-            )
-        }
-        prefs.edit().putString(Prefs.KEY_PENDING_REPORTS, arr.toString()).apply()
-    }
+    // SMS reports live in SmsResults (shared with SmsSentReceiver); only the remote-command
+    // queue is owned here.
 
     private fun loadCmdReports(prefs: SharedPreferences): List<CmdReport> {
         val raw = prefs.getString(Prefs.KEY_REMOTE_COMMAND_REPORTS, null) ?: return emptyList()

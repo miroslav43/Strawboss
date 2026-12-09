@@ -31,18 +31,38 @@ server to reach in. In *pull* mode the phone initiates the connection outbound t
 2. Every *poll interval* (default 20s) it check-ins again. For a device flagged
    `is_sms_gateway = true`, the response carries `pendingSms: [{id, to, body}]`
    (claimed atomically server-side: `pending → sent`).
-3. The app sends each SMS via `SmsManager` and **queues a delivery report**
-   `{id, status:sent|failed, error?}`, which it sends on the **next** check-in
-   (`sent → delivered | failed`). So the `/messages` monitor confirms delivery
-   within one poll interval.
+3. The app sends each SMS via `SmsManager`. Since **v1.4** every part carries a "sent"
+   PendingIntent and the app reports the **real radio outcome** `{id, status:sent|failed,
+   error?}` once all parts have answered (`SmsSentReceiver` -> `SmsResults`), on the
+   **next** check-in (`sent → delivered | failed`). A result that never arrives within 90 s
+   is reported as `sent` (SmsManager accepted the call) so the row is not left claimed.
+   So the `/messages` monitor confirms delivery within a poll interval or two.
 
 **Durability window:** reports are persisted to prefs before the next check-in, so an
-app/OS kill won't silently drop them. A message left in `sent` (claimed but never
-confirmed) is recoverable with the **Retry** button on the admin `/messages` page —
-it resets the row to `pending` so a gateway re-claims it.
+app/OS kill won't silently drop them, and are removed by id only after the server
+accepted them. Server side (F65) a message left in `sent` (claimed, never reported) is
+re-served after a **10-minute lease** (max 3 claims, never older than 6 h) and then failed
+with a legible reason; the **Retry** button on the admin `/messages` page still resets a
+row to `pending` by hand. The app never sends the same SMS id twice while a report for it is
+in flight or queued.
+
+### v1.4 (versionCode 5) — why it exists (N01)
+Every driver SMS since 2026-09-11 failed on the Samsung gateway: the texts contain
+diacritics (UCS-2) and are multipart, and that telephony stack throws
+`SecurityException ... getGroupIdLevel1` unless `READ_PHONE_STATE` is granted **at runtime**
+(it was only declared in the manifest). v1.4:
+- requests `READ_PHONE_STATE` at first launch (accept the dialog);
+- if a multipart send is still refused, falls back to **per-part `sendTextMessage`**
+  (arrives as separate texts rather than being lost);
+- validates the phone number **after cleaning** it (spaces, dashes, dots, parentheses,
+  NBSP, `tel:` prefix), so `0722 123 456` no longer fails with "Invalid phone number";
+- reports the real per-SMS result instead of "sent" the moment `SmsManager` returned.
+
+The backend now also normalizes numbers to E.164 and renders the driver texts in plain
+GSM-7 (no diacritics, <= 2 segments), which on its own avoids the UCS-2 path.
 
 ## Making a phone the gateway (one-time)
-1. Install + open the app, grant **SEND_SMS** (and notifications), allow the
+1. Install + open the app, grant **SEND_SMS** and **READ_PHONE_STATE** (and notifications), allow the
    battery-optimization exemption. Set the **Server URL** (`https://nortiauno.com`),
    press **START**. The app registers and the UI shows `înregistrat`.
 2. In **super-admin → Devices**, open the phone (it appears under *Unassigned*) and flip
@@ -111,7 +131,9 @@ keytool -genkey -v -keystore smsgateway.jks -keyalg RSA -keysize 2048 \
   remote-command dispatch (`report_state`, `fetch_logs`) and richer device fields
 - `LogBuffer.kt` — in-memory log ring buffer feeding `fetch_logs`
 - `HttpServer.kt` — legacy NanoHTTPD push server on `:8080` (optional)
-- `SmsSender.kt` — `SmsManager` send (multipart), phone validation
+- `SmsSender.kt` — `SmsManager` send (tracked per part, SecurityException fallback), phone cleaning + validation
+- `SmsResults.kt` — per-SMS in-flight accounting + the report queue for the next check-in
+- `SmsSentReceiver.kt` — manifest receiver for the per-part "sent" result
 - `NetUtils.kt` — local-IP lookup (for the local-server URL display)
 - `Prefs.kt` — config, gateway identity, health counters
 

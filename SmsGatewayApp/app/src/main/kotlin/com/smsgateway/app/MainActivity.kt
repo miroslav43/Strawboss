@@ -31,6 +31,15 @@ class MainActivity : AppCompatActivity() {
             appendLog("✗ Permisiune SEND_SMS REFUZATĂ – SMS-urile nu vor funcționa")
             Toast.makeText(this, "Permisiunea SEND_SMS este necesară", Toast.LENGTH_LONG).show()
         }
+        // v1.4 (N01): READ_PHONE_STATE is a runtime ("dangerous") permission. Without it the
+        // Samsung telephony stack throws SecurityException (getGroupIdLevel1) on UCS-2 /
+        // multipart sends. The app now falls back to per-part sends, but granting it keeps
+        // long texts in ONE concatenated message.
+        if (result["android.permission.READ_PHONE_STATE"] == true) {
+            appendLog("✓ Permisiune READ_PHONE_STATE acordată")
+        } else if (result.containsKey("android.permission.READ_PHONE_STATE")) {
+            appendLog("⚠ READ_PHONE_STATE refuzată – SMS-urile lungi vor pleca pe bucăți")
+        }
     }
 
     private val logReceiver = object : BroadcastReceiver() {
@@ -115,6 +124,9 @@ class MainActivity : AppCompatActivity() {
         val needed = ArrayList<String>()
         if (ContextCompat.checkSelfPermission(this, "android.permission.SEND_SMS") != 0) {
             needed.add("android.permission.SEND_SMS")
+        }
+        if (ContextCompat.checkSelfPermission(this, "android.permission.READ_PHONE_STATE") != 0) {
+            needed.add("android.permission.READ_PHONE_STATE")
         }
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, "android.permission.POST_NOTIFICATIONS") != 0

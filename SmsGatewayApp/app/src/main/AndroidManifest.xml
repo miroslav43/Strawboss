@@ -63,5 +63,15 @@
             android:name=".WatchdogReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <!--
+          v1.4: per-part "SMS sent" result from the telephony stack (fired through explicit,
+          immutable PendingIntents created in SmsSender). Declared here rather than registered
+          at runtime so a result still lands after the process was killed and relaunched.
+        -->
+        <receiver
+            android:name=".SmsSentReceiver"
+            android:enabled="true"
+            android:exported="false" />
     </application>
 </manifest>
