@@ -4,6 +4,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  ConflictException,
   UnauthorizedException,
   HttpException,
   HttpStatus,
@@ -398,34 +399,55 @@ export class TripRequestsService {
 
     const code = internalCode ?? `AUX-${randomUUID().slice(0, 6).toUpperCase()}`;
 
-    const machineRows = (await this.drizzleProvider.db.execute(
-      sql`INSERT INTO machines (
-            organization_id, machine_type, is_auxiliary,
-            registration_plate, internal_code, make, model,
-            owner_company_name, owner_company_address, owner_company_cui,
-            is_active
-          ) VALUES (
-            ${req.organizationId}::uuid, 'truck'::machine_type, true,
-            ${req.truckRegistrationPlate}, ${code}, ${req.truckMake ?? null}, ${req.truckModel ?? null},
-            ${req.companyName ?? null}, ${req.companyAddress ?? null}, ${req.companyCui ?? null},
-            true
-          )
-          RETURNING id`,
-    )) as unknown as { id: string }[];
-    const machineId = machineRows[0]?.id;
+    // F113/F131: mint the one-time truck and flip the request in ONE transaction,
+    // with the request's own `status = 'pending'` as the arbiter. Before, the
+    // machine INSERT and the status UPDATE were two independent statements behind
+    // a read-then-check: a double click (or two admins) passed the `pending`
+    // check twice, minted TWO trucks, and the loser's truck stayed behind as an
+    // orphan "available" machine on the board. Now the loser's UPDATE matches zero
+    // rows once the winner commits, throws, and its machine INSERT rolls back
+    // with it.
+    const confirmed = await this.drizzleProvider.db.transaction(async (tx) => {
+      const machineRows = (await tx.execute(
+        sql`INSERT INTO machines (
+              organization_id, machine_type, is_auxiliary,
+              registration_plate, internal_code, make, model,
+              owner_company_name, owner_company_address, owner_company_cui,
+              is_active
+            ) VALUES (
+              ${req.organizationId}::uuid, 'truck'::machine_type, true,
+              ${req.truckRegistrationPlate}, ${code}, ${req.truckMake ?? null}, ${req.truckModel ?? null},
+              ${req.companyName ?? null}, ${req.companyAddress ?? null}, ${req.companyCui ?? null},
+              true
+            )
+            RETURNING id`,
+      )) as unknown as { id: string }[];
+      const newMachineId = machineRows[0]?.id;
+      if (!newMachineId) throw new BadRequestException('Camionul auxiliar nu a putut fi creat.');
 
-    const updated = (await this.drizzleProvider.db.execute(
-      sql`UPDATE trip_requests SET
-            status = ${RequestStatus.confirmed}::request_status,
-            machine_id = ${machineId}::uuid,
-            source_depot_id = ${depotId ?? null}::uuid,
-            source_parcel_id = ${parcelId ?? null}::uuid,
-            confirmed_by = ${userId}::uuid,
-            confirmed_at = NOW(),
-            updated_at = NOW()
-          WHERE id = ${id}::uuid
-          RETURNING ${TR_COLS}`,
-    )) as unknown as TripRequest[];
+      const rows = (await tx.execute(
+        sql`UPDATE trip_requests SET
+              status = ${RequestStatus.confirmed}::request_status,
+              machine_id = ${newMachineId}::uuid,
+              source_depot_id = ${depotId ?? null}::uuid,
+              source_parcel_id = ${parcelId ?? null}::uuid,
+              confirmed_by = ${userId}::uuid,
+              confirmed_at = NOW(),
+              updated_at = NOW()
+            WHERE id = ${id}::uuid
+              AND status = ${RequestStatus.pending}::request_status
+              AND deleted_at IS NULL
+            RETURNING ${TR_COLS}`,
+      )) as unknown as TripRequest[];
+      if (!rows.length) {
+        // Lost the race (or the request was cancelled meanwhile). Throwing rolls
+        // the machine INSERT back, so nothing is left behind.
+        throw new ConflictException('Cererea a fost deja procesată.');
+      }
+      return { updated: rows, machineId: newMachineId };
+    });
+    const updated = confirmed.updated;
+    const machineId: string | undefined = confirmed.machineId;
 
     this.winston.log('flow', `Trip request ${id} confirmed → aux truck ${machineId}`, {
       context: 'TripRequestsService',
@@ -944,6 +966,39 @@ export class TripRequestsService {
     const orgFilter = orgId !== null ? sql` AND organization_id = ${orgId}::uuid` : sql``;
 
     await this.drizzleProvider.db.transaction(async (tx) => {
+      // F44: the stage gate above ran BEFORE this transaction, so a loader
+      // finishing the load in between (planned -> loaded) would still have the
+      // trip deleted from under them. Lock the request's live trips and re-check
+      // their status under the lock; the UPDATE below is also status-guarded.
+      const liveTrips = (await tx.execute(
+        sql`SELECT id, status FROM trips
+             WHERE trip_request_id = ${id}::uuid AND deleted_at IS NULL
+             FOR UPDATE`,
+      )) as unknown as { id: string; status: string }[];
+      if (
+        liveTrips.some((t) => t.status !== TripStatus.planned && t.status !== TripStatus.cancelled)
+      ) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'stage_not_deletable',
+          code: 'AUX_TRIP_NOT_UNPLANNABLE',
+          message:
+            'Această cursă este deja în desfășurare sau finalizată și nu mai poate fi ștearsă.',
+        });
+      }
+
+      // F45: loads of the trips being deleted die with them (see
+      // TripsService.softDelete) — otherwise the stock gate keeps counting bales
+      // of a transport every report already excludes.
+      await tx.execute(
+        sql`UPDATE bale_loads SET deleted_at = NOW(), updated_at = NOW()
+             WHERE trip_id IN (
+                     SELECT id FROM trips
+                      WHERE trip_request_id = ${id}::uuid AND deleted_at IS NULL
+                   )
+               AND deleted_at IS NULL`,
+      );
+
       // Soft-delete (never NULL trip_id) any task assigned against a live trip
       // on this request, same invariant TripsService.softDelete relies on.
       await tx.execute(
@@ -959,7 +1014,9 @@ export class TripRequestsService {
       // trip behind; deleting the request should not leave that dangling.
       await tx.execute(
         sql`UPDATE trips SET deleted_at = NOW(), updated_at = NOW()
-             WHERE trip_request_id = ${id}::uuid AND deleted_at IS NULL`,
+             WHERE trip_request_id = ${id}::uuid
+               AND deleted_at IS NULL
+               AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.cancelled}::trip_status)`,
       );
       // Retire the one-time auxiliary truck minted at confirm() — same cleanup
       // cancel() performs; it has no purpose beyond this transport.
@@ -1061,7 +1118,7 @@ export class TripRequestsService {
   /** Verify the 4-digit portal code for a slug; returns portal metadata. */
   async verifyPortalCode(slug: string, code: string): Promise<PortalInfo> {
     const org = await this.resolveOrgBySlug(slug);
-    if (!org.request_access_code || org.request_access_code !== code) {
+    if (!org.request_access_code || !pinEquals(org.request_access_code, code)) {
       // No beneficiarySlug on this route — key the per-slug lockout on the org
       // slug alone (same convention PinThrottleGuard uses: beneficiarySlug ?? '').
       await this.pinThrottle.recordFailure(slug, '');
@@ -1097,7 +1154,7 @@ export class TripRequestsService {
      * "indisponibil" state by design.
      */
     await this.featuresService.assertEnabledForOrg(org.id, 'portals.public_request');
-    if (!org.request_access_code || org.request_access_code !== code) {
+    if (!org.request_access_code || !pinEquals(org.request_access_code, code)) {
       await this.pinThrottle.recordFailure(slug, '');
       throw new ForbiddenException('Cod invalid.');
     }
@@ -1197,8 +1254,13 @@ export class TripRequestsService {
     return {
       displayName: row.beneficiary.displayName,
       companyName: row.beneficiary.companyName,
-      companyAddress: row.beneficiary.companyAddress,
-      companyCui: row.beneficiary.companyCui,
+      // F148: this route is reachable with NO credential — the slugs are guessable
+      // and the portal link is shared widely. The company's address and tax id
+      // (CUI) are business-identifying data, so they are only handed out by
+      // `verifyBeneficiaryPin`, i.e. after the daily PIN has been proven. The
+      // fields stay in the shape (null) so an older web build renders "—".
+      companyAddress: null,
+      companyCui: null,
       organizationName: row.org.name,
       allowedCropTypes: row.org.allowedCropTypes as CropType[],
     };
@@ -1208,7 +1270,7 @@ export class TripRequestsService {
     orgSlug: string,
     beneficiarySlug: string,
     pin: string,
-  ): Promise<{ ok: true }> {
+  ): Promise<{ ok: true; companyAddress: string | null; companyCui: string | null }> {
     const row = await this.beneficiariesService.findBySlugPublic(orgSlug, beneficiarySlug);
     if (!row || !pinEquals(row.beneficiary.dailyPin, pin)) {
       await this.pinThrottle.recordFailure(orgSlug, beneficiarySlug);
@@ -1218,7 +1280,13 @@ export class TripRequestsService {
     // Clear the counter only after the freshness check, so a correct-but-stale PIN
     // can't be used to reset the brute-force lockout.
     await this.pinThrottle.recordSuccess(orgSlug, beneficiarySlug);
-    return { ok: true };
+    // F148: the details withheld from the pre-PIN info route. `ok` is unchanged, so
+    // a client that ignores the extra fields behaves exactly as before.
+    return {
+      ok: true,
+      companyAddress: row.beneficiary.companyAddress,
+      companyCui: row.beneficiary.companyCui,
+    };
   }
 
   async submitBeneficiaryRequest(

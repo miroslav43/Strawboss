@@ -1,7 +1,17 @@
-import { Body, Controller, Param, ParseUUIDPipe, Patch, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  UseGuards,
+  UseInterceptors,
+} from '@nestjs/common';
 import { BeneficiaryRecordsService } from './beneficiary-records.service';
 import { BeneficiaryPinVerifier } from './beneficiary-pin.verifier';
 import { PinThrottleGuard } from './pin-throttle.guard';
+import { ClientIpContextInterceptor } from '../common/client-ip';
 import { Public } from '../auth';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
 import {
@@ -40,6 +50,8 @@ const updateDriverBody = updateBeneficiaryDriverSchema.extend({ pin: portalPinSc
  * from the slugs and re-verifies the daily PIN via BeneficiaryPinVerifier before
  * touching data; PinThrottleGuard enforces the per-IP / lockout limits.
  */
+// F51: client-IP scope for the per-source PIN lockout (see PinThrottleService).
+@UseInterceptors(ClientIpContextInterceptor)
 @Controller('public')
 export class BeneficiaryRecordsController {
   constructor(

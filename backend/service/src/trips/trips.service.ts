@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  ServiceUnavailableException,
   Inject,
   OnModuleInit,
   forwardRef,
@@ -33,11 +34,11 @@ import {
   MessageKind,
   DEFAULT_LOCALE,
   type UserRole,
-  type PublicSignInfo,
   type PublicArrivalCmrInfo,
 } from '@strawboss/types';
 import { QUEUE_CMR_GENERATION } from '../jobs/queues';
 import { CmrScansService } from '../cmr-scans/cmr-scans.service';
+import type { SqlExecutor } from '../documents/documents.service';
 import type {
   TripCreateDto,
   StartLoadingDto,
@@ -62,7 +63,7 @@ import {
   auxTripDestinationName,
 } from '@strawboss/domain';
 import { isFeatureEnabled } from '@strawboss/types';
-import type { FeatureKey, Locale } from '@strawboss/types';
+import type { Locale } from '@strawboss/types';
 import { FeaturesService } from '../features/features.service';
 import { tServer } from '../common';
 
@@ -72,6 +73,46 @@ import { tServer } from '../common';
  * apart before any `::date` cast — see the date handling in list().
  */
 const CALENDAR_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * "Today" and "the day this timestamp falls on" in the OPERATIONAL timezone.
+ *
+ * `CURRENT_DATE` / `created_at::date` follow the database session timezone (UTC
+ * on Supabase), while `task_assignments.assignment_date` is a calendar day the
+ * admin picked in Romania. For three hours every night (00:00-03:00 local, 01:00-
+ * 04:00 in winter) the two disagreed, so a loader scanning a truck just after
+ * midnight did not find the truck's planned trip/task and got a fresh trip with no
+ * destination (F42). Compare in Europe/Bucharest on both sides instead.
+ */
+const ROMANIA_TODAY_SQL = sql`(NOW() AT TIME ZONE 'Europe/Bucharest')::date`;
+const romaniaDaySql = (col: ReturnType<typeof sql>) =>
+  sql`(${col} AT TIME ZONE 'Europe/Bucharest')::date`;
+
+/**
+ * How many days back the boot-time trip backfill looks. Today + future are always
+ * in scope; the default of 1 also covers a task whose trip-creation failed
+ * yesterday evening. Tunable, hard-clamped to a month.
+ */
+const BOOT_BACKFILL_DAYS = clampInt(
+  process.env.STRAWBOSS_TRIP_BACKFILL_DAYS === undefined
+    ? undefined
+    : Number(process.env.STRAWBOSS_TRIP_BACKFILL_DAYS),
+  1,
+  30,
+);
+
+/**
+ * How long the one-time arrival-CMR link (`/<slug>/cmr/<token>`) stays valid,
+ * counted from the moment the load was finished (F150). The token used to live
+ * forever: an SMS found in an old phone, a screenshot or a forwarded message
+ * could still upload "proof of delivery" months later. 30 days comfortably
+ * outlasts the longest real haul + paperwork delay; override with
+ * CMR_LINK_TTL_DAYS (1..365).
+ */
+const CMR_LINK_TTL_DAYS = clampInt(Number(process.env.CMR_LINK_TTL_DAYS), 30, 365, 1);
+
+/** `t` must be the alias of `trips`. Fresh = loaded less than the TTL ago. */
+const LINK_FRESH_SQL = sql`COALESCE(t.loading_completed_at, t.created_at) > NOW() - (${CMR_LINK_TTL_DAYS}::int * INTERVAL '1 day')`;
 
 /**
  * Hard cap on the trips list. NOT caller-overridable — see the note on the
@@ -233,6 +274,11 @@ export class TripsService implements OnModuleInit {
    * auto-upsert errored out. Idempotent: only rows with trip_id IS NULL.
    */
   async onModuleInit(): Promise<void> {
+    // F43: let an admin/transporter DELIVERY-CMR upload complete an aux trip.
+    // Registered here (not injected the other way round) because CmrScansModule
+    // is a leaf that TripsModule imports — a back-reference would be a cycle.
+    this.cmrScansService.registerDeliveryHook((ctx) => this.completeAuxiliaryOnDeliveryScan(ctx));
+
     // Guard this boot backfill with a global advisory lock: when both API
     // replicas cold-start at once (VM reboot / first stack deploy), only ONE may
     // run the scan. Otherwise two replicas can materialize the SAME truck task
@@ -265,7 +311,14 @@ export class TripsService implements OnModuleInit {
               AND ta.deleted_at IS NULL
               AND ta.trip_id IS NULL
               AND ta.parent_assignment_id IS NOT NULL
-              AND ta.destination_id IS NOT NULL`,
+              AND ta.destination_id IS NOT NULL
+              -- F134: only the live operational window. Without it every boot (each
+              -- deploy / replica restart) re-materialised EVERY historical truck
+              -- task that never got a trip — months of them — into fresh "planned"
+              -- trips that then glued themselves to the phones (the pull
+              -- force-includes non-terminal trips) until the stale-plan sweep
+              -- cancelled them the next night.
+              AND ta.assignment_date >= (${ROMANIA_TODAY_SQL} - ${BOOT_BACKFILL_DAYS}::int)`,
       )) as unknown as { id: string }[];
       if (rows.length === 0) return;
 
@@ -750,12 +803,42 @@ export class TripsService implements OnModuleInit {
     return `${prefix}${seq}`;
   }
 
+  /**
+   * Queue a CMR (re)generation, best-effort.
+   *
+   * Every caller runs AFTER the status UPDATE has committed. A Redis hiccup that
+   * bubbled out of `queue.add` used to turn an already-applied transition into a
+   * 500; the phone then retried a transition the server had performed, and the
+   * trip sat in an ambiguous state (F08). The document is regenerable on demand,
+   * so a failed enqueue is a warning, never a failed request.
+   */
+  private async enqueueCmr(tripId: string, orgId: string | null, stage: 1 | 2): Promise<void> {
+    try {
+      await this.cmrQueue.add('generate', { tripId, orgId, stage });
+    } catch (err) {
+      this.winston.warn('CMR enqueue failed (transition already committed)', {
+        context: 'TripsService',
+        tripId,
+        stage,
+        err: err instanceof Error ? { message: err.message } : err,
+      });
+    }
+  }
+
   private validateTransition(currentStatus: TripStatus, event: string): void {
     const available = getAvailableTransitions(currentStatus);
     if (!available.includes(event)) {
-      throw new BadRequestException(
-        `Transition '${event}' is not allowed from status '${currentStatus}'. Available: ${available.join(', ')}`,
-      );
+      // F15: the MESSAGE is unchanged on purpose — mobile (vc55) classifies this
+      // refusal by `/not allowed from status/i` as "already moved on, treat as
+      // success". `code` + `details` are additive: a client that wants to react to
+      // WHY (e.g. show the real current status) no longer has to parse the prose.
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: `Transition '${event}' is not allowed from status '${currentStatus}'. Available: ${available.join(', ')}`,
+        code: 'TRANSITION_NOT_ALLOWED',
+        details: { currentStatus, event, available },
+      });
     }
   }
 
@@ -932,7 +1015,7 @@ export class TripsService implements OnModuleInit {
             WHERE truck_id = ${dto.truckId}
               AND deleted_at IS NULL
               AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status)
-              AND created_at::date = CURRENT_DATE
+              AND ${romaniaDaySql(sql`created_at`)} = ${ROMANIA_TODAY_SQL}
               ${orgId !== null ? sql`AND organization_id = ${orgId}::uuid` : sql``}
             ORDER BY created_at DESC
             LIMIT 1
@@ -973,7 +1056,7 @@ export class TripsService implements OnModuleInit {
               FROM task_assignments ta
               JOIN delivery_destinations dd ON dd.id = ta.destination_id
               WHERE ta.machine_id = ${dto.truckId}
-                AND ta.assignment_date = CURRENT_DATE
+                AND ta.assignment_date = ${ROMANIA_TODAY_SQL}
                 AND ta.deleted_at IS NULL
                 AND ta.destination_id IS NOT NULL
                 AND dd.deleted_at IS NULL
@@ -1052,7 +1135,7 @@ export class TripsService implements OnModuleInit {
           await tx.execute(
             sql`UPDATE task_assignments SET trip_id = ${tripId}, updated_at = NOW()
                 WHERE machine_id = ${dto.truckId}
-                  AND assignment_date = CURRENT_DATE
+                  AND assignment_date = ${ROMANIA_TODAY_SQL}
                   AND deleted_at IS NULL
                   AND trip_id IS NULL`,
           );
@@ -1230,7 +1313,7 @@ export class TripsService implements OnModuleInit {
    * COLLAPSES the trip to `completed`: stage-1 CMR is queued here (an auxiliary
    * trip never calls depart()), a one-time public sign token is minted, and the
    * external driver is SMS'd a sign-and-leave link. The driver's later signature
-   * (via signByPublicToken) finalizes stage-2 of the document.
+   * (via completeAuxiliaryOnArrivalCmr) finalizes stage-2 of the document.
    */
   /**
    * A caller's signature on a trip action (loader registering a load, depot
@@ -1548,6 +1631,7 @@ export class TripsService implements OnModuleInit {
           WHERE t.public_sign_token = ${token}
             AND t.is_auxiliary = true
             AND t.deleted_at IS NULL
+            AND ${LINK_FRESH_SQL}
           LIMIT 1`,
       )
       .catch(() => [])) as unknown as {
@@ -1590,11 +1674,12 @@ export class TripsService implements OnModuleInit {
     scanId?: string | null,
   ): Promise<{ ok: true }> {
     const found = (await this.drizzleProvider.db.execute(
-      sql`SELECT id, organization_id, trip_request_id, status, public_sign_token_used_at
-          FROM trips
-          WHERE public_sign_token = ${token}
-            AND is_auxiliary = true
-            AND deleted_at IS NULL
+      sql`SELECT t.id, t.organization_id, t.trip_request_id, t.status, t.public_sign_token_used_at
+          FROM trips t
+          WHERE t.public_sign_token = ${token}
+            AND t.is_auxiliary = true
+            AND t.deleted_at IS NULL
+            AND ${LINK_FRESH_SQL}
           LIMIT 1`,
     )) as unknown as {
       id: string;
@@ -1629,19 +1714,10 @@ export class TripsService implements OnModuleInit {
         parts.length,
         tx,
       );
-      const completed = (await tx.execute(
-        sql`UPDATE trips SET
-              status = ${TripStatus.completed}::trip_status,
-              completed_at = COALESCE(completed_at, NOW()),
-              public_sign_token_used_at = NOW(),
-              updated_at = NOW()
-            WHERE id = ${trip.id}
-              AND is_auxiliary = true
-              AND status = ${TripStatus.loaded}::trip_status
-              AND public_sign_token_used_at IS NULL
-            RETURNING id`,
-      )) as unknown as { id: string }[];
-      if (!completed.length) {
+      const completed = await this.markAuxiliaryCompleted(tx, trip.id, orgId, {
+        requireTokenUnused: true,
+      });
+      if (!completed) {
         // Lost a race with a concurrent submission — roll back the document
         // insert too, so the loser leaves no trace.
         throw new ConflictException('Documentul de sosire a fost deja încărcat.');
@@ -1650,14 +1726,249 @@ export class TripsService implements OnModuleInit {
 
     this.logTripFlow(trip.id, 'AUX_ARRIVAL_CMR_UPLOADED', TripStatus.loaded, TripStatus.completed);
     // Stage-2 CMR — finalize the document now that the trip is done.
-    await this.cmrQueue.add('generate', { tripId: trip.id, orgId, stage: 2 }).catch((err) =>
-      this.winston.warn('completeAuxiliaryOnArrivalCmr: CMR enqueue failed', {
-        context: 'TripsService',
-        tripId: trip.id,
-        err: err instanceof Error ? { message: err.message } : err,
-      }),
-    );
+    await this.enqueueCmr(trip.id, orgId, 2);
     return { ok: true };
+  }
+
+  /**
+   * The ONE place an auxiliary trip is flipped `loaded -> completed` outside
+   * `forceStatus`. It runs inside a transaction the caller owns, so the document
+   * insert and the completion commit (or roll back) together.
+   *
+   * F133: the SQL below bypasses `getAvailableTransitions()` like every direct
+   * UPDATE, so consult the domain map first — if `AUX_COMPLETE` ever leaves
+   * `loaded`, this fails loudly instead of silently completing a trip the state
+   * machine no longer allows. `requireTokenUnused` makes the public link
+   * one-time; the admin/transporter upload path does not need it, but marks the
+   * link used so the driver cannot upload a second document afterwards.
+   *
+   * Returns false when nothing matched (already completed / cancelled / not
+   * auxiliary) — the caller decides whether that is an error.
+   */
+  private async markAuxiliaryCompleted(
+    tx: SqlExecutor,
+    tripId: string,
+    orgId: string,
+    opts: { requireTokenUnused: boolean },
+  ): Promise<boolean> {
+    this.validateTransition(TripStatus.loaded, 'AUX_COMPLETE');
+    const rows = (await tx.execute(
+      sql`UPDATE trips SET
+            status = ${TripStatus.completed}::trip_status,
+            completed_at = COALESCE(completed_at, NOW()),
+            public_sign_token_used_at = COALESCE(public_sign_token_used_at, NOW()),
+            updated_at = NOW()
+          WHERE id = ${tripId}::uuid
+            AND organization_id = ${orgId}::uuid
+            AND is_auxiliary = true
+            AND deleted_at IS NULL
+            AND status = ${TripStatus.loaded}::trip_status
+            ${opts.requireTokenUnused ? sql`AND public_sign_token_used_at IS NULL` : sql``}
+          RETURNING id`,
+    )) as unknown as { id: string }[];
+    return rows.length > 0;
+  }
+
+  /**
+   * F43: an admin / transporter who uploads the DELIVERY CMR of an auxiliary
+   * request (`POST /cmr-scans/request/:id?kind=delivery`) used to leave the trip
+   * `loaded` forever — only the driver's public link completed it, and a driver
+   * who never opens the SMS (or an admin who simply has the paper) had no way
+   * out except `force-status`. Registered with `CmrScansService` in
+   * `onModuleInit`; runs inside the upload's own transaction, and returns the
+   * post-commit work (stage-2 CMR) for the caller to run once it is durable.
+   */
+  private async completeAuxiliaryOnDeliveryScan(ctx: {
+    orgId: string;
+    tripId: string;
+    tx: SqlExecutor;
+  }): Promise<(() => Promise<void>) | void> {
+    const done = await this.markAuxiliaryCompleted(ctx.tx, ctx.tripId, ctx.orgId, {
+      requireTokenUnused: false,
+    });
+    if (!done) return; // not an aux trip, or not in `loaded` — nothing to complete
+    return async () => {
+      this.logTripFlow(
+        ctx.tripId,
+        'AUX_DELIVERY_SCAN_UPLOADED',
+        TripStatus.loaded,
+        TripStatus.completed,
+      );
+      await this.enqueueCmr(ctx.tripId, ctx.orgId, 2);
+    };
+  }
+
+  /** The public arrival-CMR URL for a token (same shape the driver SMS carries). */
+  private async buildArrivalCmrUrl(orgId: string | null, token: string): Promise<string> {
+    const slug = await this.resolveOrgSlug(orgId);
+    return slug
+      ? `${this.publicWebBaseUrl()}/${slug}/cmr/${token}`
+      : `${this.publicWebBaseUrl()}/cmr/${token}`;
+  }
+
+  /**
+   * F43: what an admin/dispatcher needs when an external driver "never got the
+   * SMS" — the live link, whether it is still usable, and when it lapses. Before
+   * this the link was only ever visible inside the SMS body, so the only remedy
+   * for a lost message was `force-status`.
+   */
+  async getAuxiliaryCmrLink(
+    id: string,
+    orgId: string | null,
+  ): Promise<{
+    url: string;
+    status: TripStatus;
+    used: boolean;
+    expired: boolean;
+    expiresAt: string;
+    driverPhone: string | null;
+  }> {
+    const row = await this.loadAuxiliaryLinkRow(id, orgId);
+    const anchor = new Date(row.link_anchor_at);
+    const expiresAt = new Date(anchor.getTime() + CMR_LINK_TTL_DAYS * 86_400_000);
+    return {
+      url: await this.buildArrivalCmrUrl(row.organization_id, row.public_sign_token),
+      status: row.status,
+      used: row.public_sign_token_used_at != null,
+      expired: expiresAt.getTime() <= Date.now(),
+      expiresAt: expiresAt.toISOString(),
+      driverPhone: row.external_driver_phone,
+    };
+  }
+
+  /**
+   * Re-send the (same) arrival-CMR link to the external driver. Refuses a link
+   * that is used, expired, or belongs to a trip that is no longer `loaded`: a
+   * second SMS must never resurrect something the public routes already reject.
+   */
+  async resendAuxiliaryCmrLink(
+    id: string,
+    orgId: string | null,
+  ): Promise<{ ok: true; sentTo: string }> {
+    const row = await this.loadAuxiliaryLinkRow(id, orgId);
+    if (row.status !== TripStatus.loaded || row.public_sign_token_used_at != null) {
+      throw new ConflictException('Documentul de sosire a fost deja încărcat sau cursa e închisă.');
+    }
+    const expiresAt = new Date(row.link_anchor_at).getTime() + CMR_LINK_TTL_DAYS * 86_400_000;
+    if (expiresAt <= Date.now()) {
+      throw new ConflictException(
+        'Link-ul a expirat. Încărcați CMR-ul de sosire din pagina cererii sau închideți cursa cu force-status.',
+      );
+    }
+    const phone = row.external_driver_phone?.trim();
+    if (!phone) {
+      throw new BadRequestException('Cursa nu are un număr de telefon al șoferului extern.');
+    }
+    const cmrUrl = await this.buildArrivalCmrUrl(row.organization_id, row.public_sign_token);
+    // External driver: no `users` row, so no locale preference (see the same note
+    // in applyAuxiliaryLoadedSideEffects) — DEFAULT_LOCALE.
+    const tpl = messageTemplates[MessageKind.driver_arrival_cmr_link][DEFAULT_LOCALE]({
+      cmrUrl,
+      baleCount: Number(row.bale_count ?? 0),
+    });
+    try {
+      await this.messaging.sendSms({
+        to: phone,
+        body: tpl.body,
+        kind: MessageKind.driver_arrival_cmr_link,
+        // orgId is load-bearing: the messaging gate reads it from here and fails
+        // OPEN without it.
+        metadata: { tripId: id, orgId: row.organization_id, resend: true },
+      });
+    } catch (err) {
+      this.winston.warn('resendAuxiliaryCmrLink: SMS failed', {
+        context: 'TripsService',
+        tripId: id,
+        err: err instanceof Error ? { message: err.message } : err,
+      });
+      throw new ServiceUnavailableException('SMS-ul nu a putut fi trimis. Încercați din nou.');
+    }
+    this.winston.log('flow', 'Arrival-CMR link re-sent', {
+      context: 'TripsService',
+      tripId: id,
+    });
+    return { ok: true, sentTo: phone };
+  }
+
+  private async loadAuxiliaryLinkRow(
+    id: string,
+    orgId: string | null,
+  ): Promise<{
+    organization_id: string | null;
+    status: TripStatus;
+    public_sign_token: string;
+    public_sign_token_used_at: string | null;
+    external_driver_phone: string | null;
+    bale_count: number | null;
+    link_anchor_at: string;
+  }> {
+    const rows = (await this.drizzleProvider.db.execute(
+      sql`SELECT t.organization_id, t.status, t.public_sign_token,
+                 t.public_sign_token_used_at, t.external_driver_phone, t.bale_count,
+                 COALESCE(t.loading_completed_at, t.created_at) AS link_anchor_at
+          FROM trips t
+          WHERE t.id = ${id}::uuid
+            AND t.is_auxiliary = true
+            AND t.deleted_at IS NULL
+            ${orgId !== null ? sql`AND t.organization_id = ${orgId}::uuid` : sql``}
+          LIMIT 1`,
+    )) as unknown as {
+      organization_id: string | null;
+      status: TripStatus;
+      public_sign_token: string | null;
+      public_sign_token_used_at: string | null;
+      external_driver_phone: string | null;
+      bale_count: number | null;
+      link_anchor_at: string;
+    }[];
+    const row = rows[0];
+    if (!row) throw new NotFoundException('Cursa auxiliară nu a fost găsită.');
+    if (!row.public_sign_token) {
+      throw new NotFoundException('Cursa nu are încă un link de sosire (încărcarea nu e finalizată).');
+    }
+    return { ...row, public_sign_token: row.public_sign_token };
+  }
+
+  /**
+   * F43: aux trips parked in `loaded` for more than `days` — the driver never
+   * uploaded the arrival CMR and nobody closed the trip. Feeds an alert / the
+   * admin to-do list (wiring lives with the alerts module). Bounded + org-scoped.
+   */
+  async findStaleAuxLoaded(
+    orgId: string,
+    days = 7,
+  ): Promise<
+    {
+      id: string;
+      tripNumber: string | null;
+      loadedAt: string;
+      externalDriverName: string | null;
+      tripRequestId: string | null;
+    }[]
+  > {
+    const safeDays = clampInt(days, 7, 365, 1);
+    const rows = await this.drizzleProvider.db.execute(
+      sql`SELECT t.id, t.trip_number AS "tripNumber",
+                 COALESCE(t.loading_completed_at, t.created_at) AS "loadedAt",
+                 t.external_driver_name AS "externalDriverName",
+                 t.trip_request_id AS "tripRequestId"
+          FROM trips t
+          WHERE t.organization_id = ${orgId}::uuid
+            AND t.is_auxiliary = true
+            AND t.status = ${TripStatus.loaded}::trip_status
+            AND t.deleted_at IS NULL
+            AND COALESCE(t.loading_completed_at, t.created_at)
+                < NOW() - (${safeDays}::int * INTERVAL '1 day')
+          ORDER BY COALESCE(t.loading_completed_at, t.created_at) ASC
+          LIMIT 200`,
+    );
+    return rows as unknown as {
+      id: string;
+      tripNumber: string | null;
+      loadedAt: string;
+      externalDriverName: string | null;
+      tripRequestId: string | null;
+    }[];
   }
 
   /** Org slug for building public driver links; null if not resolvable. */
@@ -1735,7 +2046,7 @@ export class TripsService implements OnModuleInit {
     );
 
     // CMR stage 1 — partial document with loader + driver signatures
-    await this.cmrQueue.add('generate', { tripId: id, orgId: orgId, stage: 1 });
+    await this.enqueueCmr(id, orgId, 1);
     this.winston.log('flow', `CMR stage-1 generation queued for trip ${id}`, {
       context: 'TripsService',
       tripId: id,
@@ -1919,7 +2230,7 @@ export class TripsService implements OnModuleInit {
     void this.pushToDriver(id, 'push.tripCompleted', undefined, 'trip_completed');
 
     // CMR stage 2 — regenerate/complete the document with receiver signature
-    await this.cmrQueue.add('generate', { tripId: id, orgId: orgId, stage: 2 });
+    await this.enqueueCmr(id, orgId, 2);
     this.winston.log('flow', `CMR generation queued for trip ${id}`, {
       context: 'TripsService',
       tripId: id,
@@ -2393,7 +2704,7 @@ export class TripsService implements OnModuleInit {
     }
 
     // CMR stage 2 — the completed document with the operator (receiver) signature.
-    await this.cmrQueue.add('generate', { tripId: id, orgId: orgId, stage: 2 });
+    await this.enqueueCmr(id, orgId, 2);
     this.winston.log('flow', `CMR generation queued for trip ${id}`, {
       context: 'TripsService',
       tripId: id,
@@ -2463,6 +2774,19 @@ export class TripsService implements OnModuleInit {
   ): Promise<number> {
     const { remaining } = await this.parcelBaleTally(parcelId, orgId, executor);
     return remaining;
+  }
+
+  /**
+   * Remaining bales on a parcel, computed EXACTLY as the load gates compute it
+   * (active season window + `parcel_bale_adjustments`). Public so background
+   * jobs (the truck-idle scan) read the same number a loader is held to instead
+   * of re-deriving their own — F135: the idle scan's private formula ignored
+   * adjustments and windowed on `EXTRACT(YEAR ...)`, so it alerted about a field
+   * the gate already considered empty (and stayed quiet about one it considered
+   * open).
+   */
+  async getRemainingBalesOnParcel(parcelId: string, orgId: string | null): Promise<number> {
+    return this.computeRemainingBalesOnParcel(parcelId, orgId);
   }
 
   /**
@@ -3206,6 +3530,23 @@ export class TripsService implements OnModuleInit {
       // ── INSERT path
       const taskOrgId = task.organizationId ?? null;
       const tripId = await this.drizzleProvider.db.transaction(async (tx) => {
+        // F132: serialize creation PER TASK and re-read the task under the lock.
+        // The `!task.trip_id` check above ran before any lock, so the boot
+        // backfill (one replica) and a live task create/update (the other) could
+        // both pass it and each INSERT a trip for the same task — a duplicate the
+        // driver then sees twice. The advisory lock makes the loser wait, then
+        // observe the winner's trip_id and stand down. (No row lock on purpose:
+        // registerLoad takes the trip-number lock before task rows, so locking the
+        // row first and generateTripNumber() second would be a deadlock order.)
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`trip_from_task:${taskId}`}))`,
+        );
+        const fresh = (await tx.execute(
+          sql`SELECT trip_id FROM task_assignments
+               WHERE id = ${taskId}::uuid AND deleted_at IS NULL`,
+        )) as unknown as { trip_id: string | null }[];
+        if (!fresh.length || fresh[0].trip_id) return null;
+
         const tripNumber = await this.generateTripNumber(taskOrgId, tx);
         const inserted = (await tx.execute(
           // destination_id comes straight from the task — this method already
@@ -3233,7 +3574,8 @@ export class TripsService implements OnModuleInit {
         if (!newTripId) return null;
 
         await tx.execute(
-          sql`UPDATE task_assignments SET trip_id = ${newTripId}, updated_at = NOW() WHERE id = ${taskId}`,
+          sql`UPDATE task_assignments SET trip_id = ${newTripId}, updated_at = NOW()
+               WHERE id = ${taskId}::uuid AND trip_id IS NULL`,
         );
         return newTripId;
       });
@@ -3398,38 +3740,58 @@ export class TripsService implements OnModuleInit {
      */
     let effectiveTripId = tripId;
     if (!effectiveTripId) {
-      const adoptable = (await this.drizzleProvider.db.execute(
-        sql`SELECT id FROM trips
-             WHERE trip_request_id = ${req.id}::uuid
-               AND deleted_at IS NULL
-               AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status)
-             ORDER BY created_at DESC
-             LIMIT 1`,
-      )) as unknown as { id: string }[];
-      const adopted = adoptable[0]?.id;
-      if (adopted) {
-        // Hand the trip to the new task, and detach it from the old one so the trip
-        // is never claimed by two tasks at once.
-        await this.drizzleProvider.db.execute(
-          sql`UPDATE task_assignments SET trip_id = NULL, updated_at = NOW()
-               WHERE trip_id = ${adopted}::uuid AND id <> ${taskId} AND deleted_at IS NULL`,
-        );
-        await this.drizzleProvider.db.execute(
-          sql`UPDATE task_assignments SET trip_id = ${adopted}::uuid, updated_at = NOW()
-               WHERE id = ${taskId}`,
-        );
-        this.winston.log(
-          'flow',
-          `Aux re-plan: task ${taskId} adopted existing trip ${adopted} (request ${req.id}) instead of minting a duplicate`,
-          { context: 'TripsService', taskId, tripId: adopted, requestId: req.id },
-        );
-        effectiveTripId = adopted;
-      }
-    }
-
-    if (!effectiveTripId) {
       const orgId = organizationId ?? null;
-      const newTripId = await this.drizzleProvider.db.transaction(async (tx) => {
+      // F132: adopt-or-mint is ONE critical section, keyed on the REQUEST (the
+      // identity of an auxiliary transport). It used to be two unlocked steps — a
+      // SELECT for an adoptable trip, then a separate transaction that minted — so
+      // two concurrent callers (a re-plan racing the boot backfill, or the 2 API
+      // replicas) both saw "nothing to adopt" and both minted a trip for the same
+      // request. Under the lock the second caller finds the first one's trip.
+      const outcome = await this.drizzleProvider.db.transaction(async (tx): Promise<{
+        adopted: string | null;
+        minted: string | null;
+        already: string | null;
+      }> => {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`aux_trip_from_request:${req.id}`}))`,
+        );
+
+        // The task may have been given its trip by whoever held the lock before us.
+        // No `FOR UPDATE` here on purpose: registerLoad takes the trip-number advisory
+        // lock FIRST and task rows after it, so a row lock taken before
+        // generateTripNumber() below would be the opposite order (deadlock). The
+        // advisory lock above is what serializes creators; a plain READ COMMITTED
+        // read after acquiring it already sees the previous holder's commit.
+        const fresh = (await tx.execute(
+          sql`SELECT trip_id FROM task_assignments
+               WHERE id = ${taskId}::uuid AND deleted_at IS NULL`,
+        )) as unknown as { trip_id: string | null }[];
+        if (!fresh.length) return { adopted: null, minted: null, already: null };
+        if (fresh[0].trip_id) return { adopted: null, minted: null, already: fresh[0].trip_id };
+
+        const adoptable = (await tx.execute(
+          sql`SELECT id FROM trips
+               WHERE trip_request_id = ${req.id}::uuid
+                 AND deleted_at IS NULL
+                 AND status IN (${TripStatus.planned}::trip_status, ${TripStatus.loading}::trip_status)
+               ORDER BY created_at DESC
+               LIMIT 1`,
+        )) as unknown as { id: string }[];
+        const adopted = adoptable[0]?.id;
+        if (adopted) {
+          // Hand the trip to the new task, and detach it from the old one so the
+          // trip is never claimed by two tasks at once.
+          await tx.execute(
+            sql`UPDATE task_assignments SET trip_id = NULL, updated_at = NOW()
+                 WHERE trip_id = ${adopted}::uuid AND id <> ${taskId}::uuid AND deleted_at IS NULL`,
+          );
+          await tx.execute(
+            sql`UPDATE task_assignments SET trip_id = ${adopted}::uuid, updated_at = NOW()
+                 WHERE id = ${taskId}::uuid`,
+          );
+          return { adopted, minted: null, already: null };
+        }
+
         const tripNumber = await this.generateTripNumber(orgId, tx);
         const inserted = (await tx.execute(
           sql`INSERT INTO trips (
@@ -3453,28 +3815,43 @@ export class TripsService implements OnModuleInit {
               ) RETURNING id`,
         )) as unknown as { id: string }[];
         const id = inserted[0]?.id;
-        if (!id) return null;
+        if (!id) return { adopted: null, minted: null, already: null };
         await tx.execute(
-          sql`UPDATE task_assignments SET trip_id = ${id}, updated_at = NOW() WHERE id = ${taskId}`,
+          sql`UPDATE task_assignments SET trip_id = ${id}, updated_at = NOW() WHERE id = ${taskId}::uuid`,
         );
         await tx.execute(
           sql`UPDATE trip_requests SET trip_id = ${id}, updated_at = NOW() WHERE id = ${req.id}::uuid`,
         );
-        return id;
+        return { adopted: null, minted: id, already: null };
       });
-      if (!newTripId) return;
 
-      this.logTripFlow(newTripId, 'AUTO_CREATE_AUX_FROM_TASK', 'new', TripStatus.planned);
-      await this.sendDriverAssignedSms({
-        driverPhone: req.driver_phone,
-        loaderOperatorId,
-        sourceParcelId,
-        sourceDepotId,
-        cropType: req.crop_type,
-        tripId: newTripId,
-        orgId,
-      });
-      return;
+      if (outcome.minted) {
+        const newTripId = outcome.minted;
+        this.logTripFlow(newTripId, 'AUTO_CREATE_AUX_FROM_TASK', 'new', TripStatus.planned);
+        await this.sendDriverAssignedSms({
+          driverPhone: req.driver_phone,
+          loaderOperatorId,
+          sourceParcelId,
+          sourceDepotId,
+          cropType: req.crop_type,
+          tripId: newTripId,
+          orgId,
+        });
+        return;
+      }
+      if (outcome.adopted) {
+        this.winston.log(
+          'flow',
+          `Aux re-plan: task ${taskId} adopted existing trip ${outcome.adopted} (request ${req.id}) instead of minting a duplicate`,
+          { context: 'TripsService', taskId, tripId: outcome.adopted, requestId: req.id },
+        );
+        effectiveTripId = outcome.adopted;
+      } else if (outcome.already) {
+        // A concurrent caller already gave this task its trip — just move that one.
+        effectiveTripId = outcome.already;
+      } else {
+        return; // task vanished / nothing could be minted
+      }
     }
 
     // UPDATE path — only while still planned (don't reshape an in-progress trip).
@@ -3596,126 +3973,39 @@ export class TripsService implements OnModuleInit {
     }
   }
 
-  /** Public driver page: load summary for a sign token (no auth). */
-  async getPublicSignInfo(token: string): Promise<PublicSignInfo> {
+  /**
+   * Cheap pre-flight for the PUBLIC arrival-CMR upload (F150): is this token
+   * valid, fresh, unused and on a `loaded` trip? Called BEFORE the multipart body
+   * is read, so a random/expired/replayed token costs one indexed lookup instead
+   * of the server buffering up to 15 MB of an attacker's upload only to answer
+   * 404 afterwards. The definitive, race-safe check stays inside
+   * `completeAuxiliaryOnArrivalCmr`'s transaction.
+   *
+   * The legacy `/public/sign/:token` flow (signature drawn on the driver's phone)
+   * was removed together with this: the web page has redirected to the CMR upload
+   * for a release, and the endpoint accepted an arbitrary client-supplied
+   * signature string for a token that never expired.
+   */
+  async assertArrivalCmrLinkUsable(token: string): Promise<void> {
     const rows = (await this.drizzleProvider.db
       .execute(
-        sql`SELECT t.bale_count, t.public_sign_token_used_at,
-                 o.name AS org_name,
-                 p.name AS parcel_name, p.municipality AS parcel_municipality,
-                 tr.crop_type AS req_crop_type
-          FROM trips t
-          JOIN organizations o ON o.id = t.organization_id
-          LEFT JOIN parcels p ON p.id = t.source_parcel_id
-          LEFT JOIN trip_requests tr ON tr.id = t.trip_request_id
-          WHERE t.public_sign_token = ${token}
-            AND t.is_auxiliary = true
-            AND t.deleted_at IS NULL
-          LIMIT 1`,
+        sql`SELECT t.status, t.public_sign_token_used_at
+            FROM trips t
+            WHERE t.public_sign_token = ${token}
+              AND t.is_auxiliary = true
+              AND t.deleted_at IS NULL
+              AND ${LINK_FRESH_SQL}
+            LIMIT 1`,
       )
       .catch(() => [])) as unknown as {
-      bale_count: number | null;
+      status: TripStatus;
       public_sign_token_used_at: string | null;
-      org_name: string;
-      parcel_name: string | null;
-      parcel_municipality: string | null;
-      req_crop_type: string | null;
     }[];
     const row = rows[0];
     if (!row) throw new NotFoundException('Link invalid sau expirat.');
-    return {
-      organizationName: row.org_name,
-      cropType: (row.req_crop_type as PublicSignInfo['cropType']) ?? null,
-      baleCount: Number(row.bale_count ?? 0),
-      sourceParcelName: row.parcel_name,
-      sourceParcelMunicipality: row.parcel_municipality,
-      alreadySigned: row.public_sign_token_used_at != null,
-    };
-  }
-
-  /**
-   * Resolve the organization behind a one-time public trip token and assert the
-   * feature is on.
-   *
-   * Silent no-op when the token matches nothing: the caller already produces
-   * its own deliberately non-leaky "invalid or used" error, and answering
-   * differently here would turn this into a token oracle.
-   */
-  private async assertPublicTokenFeature(token: string, feature: FeatureKey): Promise<void> {
-    const rows = (await this.drizzleProvider.db.execute(
-      sql`SELECT organization_id FROM trips
-          WHERE public_sign_token = ${token} AND deleted_at IS NULL
-          LIMIT 1`,
-    )) as unknown as { organization_id: string | null }[];
-    const orgId = rows[0]?.organization_id;
-    if (orgId) await this.features.assertEnabledForOrg(orgId, feature);
-  }
-
-  /**
-   * DEPRECATED — kept for one release only, for drivers who already received
-   * an old-style "sign the CMR" SMS link before this deploy. The admin-web
-   * `/sign/[token]` page now redirects to `/cmr/[token]` for everyone, so this
-   * is only reachable by a stale bookmark or a direct API call.
-   *
-   * Stores the driver's signature (the "last signature") and finalizes
-   * stage-2 of the CMR — same as before. The one change: it now ALSO
-   * completes the trip itself, because the 5-minute auto-complete timer that
-   * used to do that is gone. Without this, a legacy link would set
-   * `public_sign_token_used_at` (burning the one-time token) and then leave
-   * the trip stuck in `loaded` forever, since nothing else would ever
-   * complete it. One-time per token, same guarantee as before.
-   */
-  async signByPublicToken(token: string, signature: string): Promise<{ ok: true }> {
-    /*
-     * Gate BEFORE the UPDATE. This is a @Public() route, so FeaturesGuard sees
-     * no request.user and the org is only knowable from the token. It also
-     * cannot be checked afterwards: the UPDATE both stores the signature and
-     * BURNS the one-time token, so a late rejection would leave the link spent
-     * and the trip unsigned — unrecoverable.
-     */
-    await this.assertPublicTokenFeature(token, 'documents.public_sign');
-
-    const updated = (await this.drizzleProvider.db.execute(
-      sql`UPDATE trips SET
-            driver_signature_url = ${signature},
-            public_sign_token_used_at = NOW(),
-            updated_at = NOW()
-          WHERE public_sign_token = ${token}
-            AND is_auxiliary = true
-            AND deleted_at IS NULL
-            AND public_sign_token_used_at IS NULL
-          RETURNING id, organization_id, status`,
-    )) as unknown as { id: string; organization_id: string | null; status: TripStatus }[];
-    const row = updated[0];
-    if (!row) {
-      // Either invalid token or already signed — surface a clear, non-leaky error.
-      const exists = (await this.drizzleProvider.db.execute(
-        sql`SELECT public_sign_token_used_at FROM trips
-            WHERE public_sign_token = ${token} AND is_auxiliary = true AND deleted_at IS NULL
-            LIMIT 1`,
-      )) as unknown as { public_sign_token_used_at: string | null }[];
-      if (exists[0]?.public_sign_token_used_at) {
-        throw new ConflictException('Documentul a fost deja semnat.');
-      }
-      throw new NotFoundException('Link invalid sau expirat.');
+    if (row.public_sign_token_used_at || row.status !== TripStatus.loaded) {
+      throw new ConflictException('Documentul de sosire a fost deja încărcat.');
     }
-
-    // Separately guarded on `status = loaded`, so signing a trip that is
-    // already `completed` (harmless) or `cancelled` (must NOT be resurrected)
-    // touches nothing beyond the signature recorded above.
-    if (row.status === TripStatus.loaded) {
-      await this.drizzleProvider.db.execute(
-        sql`UPDATE trips SET
-              status = ${TripStatus.completed}::trip_status,
-              completed_at = COALESCE(completed_at, NOW()),
-              updated_at = NOW()
-            WHERE id = ${row.id} AND status = ${TripStatus.loaded}::trip_status`,
-      );
-    }
-    this.logTripFlow(row.id, 'AUX_DRIVER_SIGNED', row.status, TripStatus.completed);
-    // Stage-2 CMR — finalize the document now that the driver has signed.
-    await this.cmrQueue.add('generate', { tripId: row.id, orgId: row.organization_id, stage: 2 });
-    return { ok: true };
   }
 
   /**
@@ -3762,6 +4052,9 @@ export class TripsService implements OnModuleInit {
       return;
     }
 
+    // F133: this UPDATE is direct SQL, so ask the domain map (the SSOT every other
+    // transition consults) whether planned -> cancelled is still legal.
+    this.validateTransition(TripStatus.planned, 'CANCEL');
     const result = (await this.drizzleProvider.db.execute(
       sql`UPDATE trips SET
         status = ${TripStatus.cancelled},
@@ -3854,6 +4147,9 @@ export class TripsService implements OnModuleInit {
    * pulls the terminal row and the ghost disappears on the next sync.
    */
   async sweepStalePlannedTrips(): Promise<{ cancelled: number; tasksRemoved: number }> {
+    // F133: bulk SQL bypasses the per-trip transition check, so assert the one
+    // transition it performs (planned -> cancelled) against the domain map.
+    this.validateTransition(TripStatus.planned, 'CANCEL');
     const today = todayInRomania();
     const rows = (await this.drizzleProvider.db.execute(sql`
       WITH stale AS (
@@ -3950,6 +4246,23 @@ export class TripsService implements OnModuleInit {
     const from = trip.status as TripStatus;
     const isAuxiliary = trip.is_auxiliary === true;
 
+    // F44: "un-plan" hands the request back as "confirmed, unplanned" — only
+    // honest while NOTHING has physically happened. An aux trip that is loading
+    // (a loader is working under it), loaded (bales are on an external truck, a
+    // CMR link is out) or completed (the transport was DONE) must not silently
+    // revert to a plan, for ANY role: it erased a delivered July transport and
+    // its three loads. The escape hatch for a genuine mistake is explicit and
+    // audited — force-status with a reason.
+    if (isAuxiliary && from !== TripStatus.planned && from !== TripStatus.cancelled) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Cursa auxiliară cu status "${from}" nu poate fi de-planificată. Dacă e o greșeală, folosiți "force-status" cu un motiv.`,
+        code: 'AUX_TRIP_NOT_UNPLANNABLE',
+        details: { currentStatus: from },
+      });
+    }
+
     if (userRole !== 'admin') {
       const deletableStatuses = ['planned', 'loading', 'loaded', 'cancelled'];
       if (!deletableStatuses.includes(from)) {
@@ -3974,6 +4287,19 @@ export class TripsService implements OnModuleInit {
          RETURNING id`,
       );
       if (!(deleted as unknown as unknown[]).length) return deleted;
+
+      // F45: the trip's loads die with it. They used to stay live, so the stock
+      // gate (parcelBaleTally: SUM(bale_loads) with no join on trips) kept
+      // counting bales of a trip every report already excluded
+      // (`JOIN trips ... t.deleted_at IS NULL`) — the parcel looked emptier than
+      // it was and a loader could be refused a legitimate load. Same
+      // transaction, so a rollback leaves trip and loads consistent; the
+      // updated_at + audit triggers on bale_loads fire as usual, and the
+      // sync_version bump propagates the tombstone to the loader's phone.
+      await tx.execute(
+        sql`UPDATE bale_loads SET deleted_at = NOW(), updated_at = NOW()
+             WHERE trip_id = ${id}::uuid AND deleted_at IS NULL`,
+      );
 
       if (isAuxiliary) {
         // The plan died with the truck. Soft-delete the task (NOT null its
@@ -4089,7 +4415,7 @@ export class TripsService implements OnModuleInit {
     this.logTripFlow(id, 'RESOLVE_DISPUTE', from, targetStatus);
 
     if (targetStatus === TripStatus.completed) {
-      await this.cmrQueue.add('generate', { tripId: id, orgId: orgId, stage: 2 });
+      await this.enqueueCmr(id, orgId, 2);
       this.winston.log('flow', `CMR stage-2 queued for disputed→completed trip ${id}`, {
         context: 'TripsService',
         tripId: id,

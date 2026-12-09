@@ -8,6 +8,7 @@ import { DrizzleProvider } from '../database/drizzle.provider';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AlertsService } from '../alerts/alerts.service';
 import { QUEUE_TRUCK_IDLE_CHECK } from '../jobs/queues';
+import { TripsService } from './trips.service';
 
 function readIdleThresholdMin(): number {
   const raw = process.env.STRAWBOSS_TRUCK_IDLE_THRESHOLD_MIN;
@@ -40,6 +41,7 @@ export class TruckIdleProcessor extends WorkerHost {
     private readonly drizzleProvider: DrizzleProvider,
     private readonly notificationsService: NotificationsService,
     private readonly alertsService: AlertsService,
+    private readonly tripsService: TripsService,
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger,
   ) {
     super();
@@ -66,7 +68,7 @@ export class TruckIdleProcessor extends WorkerHost {
          ORDER BY truck_id, completed_at DESC
       )
       SELECT
-        lc.truck_id, lc.trip_id, lc.organization_id, lc.completed_at,
+        lc.truck_id, lc.trip_id, lc.organization_id, lc.completed_at, lc.source_parcel_id,
         m.internal_code AS truck_code,
         EXTRACT(EPOCH FROM (NOW() - lc.completed_at)) / 60.0 AS idle_minutes,
         (
@@ -79,25 +81,6 @@ export class TruckIdleProcessor extends WorkerHost {
                'arrived'::trip_status, 'delivering'::trip_status
              )
         ) AS open_iterations,
-        -- Scoped to the owning org's active season. This figure drives a push
-        -- notification telling a driver there is still work on a field; without
-        -- the window, a field finished last season would keep nagging forever.
-        -- The correlated subquery on organizations is cheap (PK lookup, a
-        -- handful of orgs) and keeps the whole thing one statement.
-        COALESCE(
-          (SELECT SUM(bp.bale_count) FROM bale_productions bp
-            WHERE bp.parcel_id = lc.source_parcel_id AND bp.deleted_at IS NULL
-              AND (o.active_season_year IS NULL
-                   OR EXTRACT(YEAR FROM bp.production_date)::int = o.active_season_year)),
-          0
-        )::int
-        - COALESCE(
-          (SELECT SUM(bl.bale_count) FROM bale_loads bl
-            WHERE bl.parcel_id = lc.source_parcel_id AND bl.deleted_at IS NULL
-              AND (o.active_season_year IS NULL
-                   OR EXTRACT(YEAR FROM (bl.loaded_at AT TIME ZONE 'Europe/Bucharest'))::int = o.active_season_year)),
-          0
-        )::int AS remaining_bales,
         (
           SELECT COUNT(*)::int FROM task_assignments ta
            WHERE ta.machine_id = lc.truck_id
@@ -106,10 +89,6 @@ export class TruckIdleProcessor extends WorkerHost {
         ) AS active_tasks
       FROM last_completed lc
       JOIN machines m ON m.id = lc.truck_id AND m.deleted_at IS NULL
-      -- LEFT so a trip with no organization (pre-multi-tenancy rows) still
-      -- appears; o.active_season_year is then NULL, which the subqueries above
-      -- read as "no season filter".
-      LEFT JOIN organizations o ON o.id = lc.organization_id AND o.deleted_at IS NULL
       WHERE lc.completed_at < NOW() - (${IDLE_THRESHOLD_MIN} || ' minutes')::interval
     `)) as unknown as {
       truck_id: string;
@@ -119,7 +98,7 @@ export class TruckIdleProcessor extends WorkerHost {
       truck_code: string;
       idle_minutes: number;
       open_iterations: number;
-      remaining_bales: number;
+      source_parcel_id: string | null;
       active_tasks: number;
     }[];
 
@@ -127,10 +106,17 @@ export class TruckIdleProcessor extends WorkerHost {
     for (const r of rows) {
       // Skip when another iteration is already in flight.
       if (Number(r.open_iterations) > 0) continue;
-      // Skip when the parcel is fully harvested+loaded.
-      if (Number(r.remaining_bales) <= 0) continue;
       // Skip when the truck has an active task assignment (driver moving).
       if (Number(r.active_tasks) > 0) continue;
+      // Skip when the parcel is fully harvested+loaded — judged by the SAME tally
+      // the load gates use (F135), asked last because it is the costly part. A
+      // depot-sourced trip has no parcel to be "remaining" on.
+      if (!r.source_parcel_id) continue;
+      const remaining = await this.tripsService.getRemainingBalesOnParcel(
+        r.source_parcel_id,
+        r.organization_id,
+      );
+      if (remaining <= 0) continue;
 
       // Dedup per idle EPISODE (the truck's last completed trip), NOT on a time
       // window or on acknowledgement. The 5-min scan previously re-created the

@@ -65,6 +65,22 @@ interface AttachMeta {
 }
 
 /**
+ * Something that must happen IN THE SAME TRANSACTION as a `delivery` scan being
+ * filed against a trip. It receives the open transaction and may return work to
+ * run once that transaction has committed.
+ *
+ * A registry instead of an import of `TripsService`: this module is a leaf that
+ * `TripsModule` imports, so a back-reference would be a module cycle. The one
+ * registrant today is `TripsService` (completes an auxiliary trip whose delivery
+ * CMR has just been uploaded by an admin/transporter — F43).
+ */
+export type DeliveryScanHook = (ctx: {
+  orgId: string;
+  tripId: string;
+  tx: SqlExecutor;
+}) => Promise<(() => Promise<void>) | void>;
+
+/**
  * The scanned *paper* CMR — the physical transport document the external driver
  * brings, photographed by the loader at the end of an auxiliary load — AND its
  * counterpart at the OTHER end: the arrival CMR the same driver photographs at
@@ -89,11 +105,55 @@ export class CmrScansService {
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger,
   ) {}
 
+  private readonly deliveryHooks: DeliveryScanHook[] = [];
+
+  /** See {@link DeliveryScanHook}. Idempotent per function identity. */
+  registerDeliveryHook(hook: DeliveryScanHook): void {
+    if (!this.deliveryHooks.includes(hook)) this.deliveryHooks.push(hook);
+  }
+
+  /**
+   * `attachScan`, plus — for a `delivery` scan on a request that has a trip —
+   * the registered hooks in the same transaction. Post-commit work runs after
+   * the commit and can never fail the upload: the document is already filed.
+   */
+  private async attachWithHooks(
+    orgId: string,
+    target: ScanTarget,
+    saved: SavedFile,
+    meta: AttachMeta,
+  ) {
+    const tripId = target.tripId;
+    if (meta.kind !== 'delivery' || !tripId || this.deliveryHooks.length === 0) {
+      return this.attachScan(orgId, target, saved, meta);
+    }
+    const afterCommit: Array<() => Promise<void>> = [];
+    const row = await this.drizzleProvider.db.transaction(async (tx) => {
+      const inserted = await this.attachScan(orgId, target, saved, meta, tx);
+      for (const hook of this.deliveryHooks) {
+        const post = await hook({ orgId, tripId, tx });
+        if (post) afterCommit.push(post);
+      }
+      return inserted;
+    });
+    for (const run of afterCommit) {
+      try {
+        await run();
+      } catch (err) {
+        this.winston.warn('CMR delivery scan: post-commit hook failed', {
+          tripId,
+          err: err instanceof Error ? { message: err.message } : err,
+        });
+      }
+    }
+    return row;
+  }
+
   /** Mobile: the loader posts the PDF it built on-device, addressed by trip. */
   async uploadForTrip(orgId: string, tripId: string, input: SaveCmrScanInput, kind: CmrScanKind) {
     const target = await this.resolveTargetFromTrip(orgId, tripId);
     const saved = await this.saveFile(input, kind);
-    return this.attachScan(orgId, target, saved, {
+    return this.attachWithHooks(orgId, target, saved, {
       kind,
       source: input.source,
       pageCount: input.pageCount,
@@ -109,7 +169,7 @@ export class CmrScansService {
   ) {
     const target = await this.resolveTargetFromRequest(orgId, requestId);
     const saved = await this.saveFile(input, kind);
-    return this.attachScan(orgId, target, saved, {
+    return this.attachWithHooks(orgId, target, saved, {
       kind,
       source: input.source,
       pageCount: input.pageCount,

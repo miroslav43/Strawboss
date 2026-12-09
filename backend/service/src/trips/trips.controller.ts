@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Delete, Param, Body, Query } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Param, Body, Query, UseInterceptors } from '@nestjs/common';
 import { z } from 'zod';
 import { TripsService } from './trips.service';
 import { SeasonsService } from '../seasons/seasons.service';
@@ -43,7 +43,11 @@ import type {
   RegisterLoadDto,
 } from '@strawboss/types';
 import { RequireFeature } from '../features/require-feature.decorator';
+import { TripSecretsInterceptor } from './trip-response';
 
+// F122: a transition answers with the row it wrote (`RETURNING *`); the bearer
+// secret of the public CMR link must never ride along.
+@UseInterceptors(TripSecretsInterceptor)
 @Controller('trips')
 export class TripsController {
   constructor(
@@ -108,6 +112,25 @@ export class TripsController {
   @Get(':id')
   findById(@Param('id') id: string, @CurrentUser() user: RequestUser) {
     return this.tripsService.findById(id, user.organizationId);
+  }
+
+  /**
+   * F43: the live arrival-CMR link of an auxiliary trip, for the admin who has to
+   * hand it to a driver who "never got the SMS". Role-gated on purpose — the URL
+   * IS the bearer secret (it is what `TripSecretsInterceptor` keeps out of every
+   * other response).
+   */
+  @Get(':id/cmr-link')
+  @Roles('admin' as UserRole, 'dispatcher' as UserRole)
+  getCmrLink(@Param('id') id: string, @CurrentUser() user: RequestUser) {
+    return this.tripsService.getAuxiliaryCmrLink(id, user.organizationId);
+  }
+
+  /** F43: re-send the same link by SMS (409 when used / expired / trip closed). */
+  @Post(':id/cmr-link/resend')
+  @Roles('admin' as UserRole, 'dispatcher' as UserRole)
+  resendCmrLink(@Param('id') id: string, @CurrentUser() user: RequestUser) {
+    return this.tripsService.resendAuxiliaryCmrLink(id, user.organizationId);
   }
 
   @Post()

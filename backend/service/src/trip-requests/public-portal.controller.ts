@@ -7,11 +7,13 @@ import {
   Param,
   Req,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
 import { TripRequestsService } from './trip-requests.service';
 import { TripsService } from '../trips/trips.service';
 import { PinThrottleGuard } from './pin-throttle.guard';
+import { ClientIpContextInterceptor } from '../common/client-ip';
 import { TokenThrottleGuard } from './token-throttle.guard';
 import { Public } from '../auth';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
@@ -19,7 +21,6 @@ import { CMR_SCAN_MAX_BYTES } from '../uploads/uploads.service';
 import {
   verifyPortalCodeSchema,
   createTripRequestSchema,
-  signTripSchema,
   portalCodeSchema,
   verifyBeneficiaryPinSchema,
   createBeneficiaryRequestSchema,
@@ -47,6 +48,9 @@ const submitTripRequestSchema = createTripRequestSchema.extend({ code: portalCod
  * TripRequestsService.verifyPortalCode/submitPublicRequest for the recordFailure/
  * recordSuccess wiring.
  */
+// F51: opens the per-request client-IP scope the PIN throttle reads when it records a
+// wrong guess (per-source lockout), without threading `ip` through every service call.
+@UseInterceptors(ClientIpContextInterceptor)
 @Controller('public')
 export class PublicPortalController {
   constructor(
@@ -76,23 +80,6 @@ export class PublicPortalController {
     return this.service.submitPublicRequest(slug, code, request);
   }
 
-  /** @deprecated superseded by GET cmr/:token — kept one release for stale links. */
-  @Get('sign/:token')
-  @Public()
-  signInfo(@Param('token') token: string) {
-    return this.tripsService.getPublicSignInfo(token);
-  }
-
-  /** @deprecated superseded by POST cmr/:token — kept one release for stale links. */
-  @Post('sign/:token')
-  @Public()
-  sign(
-    @Param('token') token: string,
-    @Body(new ZodValidationPipe(signTripSchema)) dto: { signature: string },
-  ) {
-    return this.tripsService.signByPublicToken(token, dto.signature);
-  }
-
   // ── Arrival CMR (external driver, one-time link) ───────────────────────────
 
   @Get('cmr/:token')
@@ -108,6 +95,9 @@ export class PublicPortalController {
     if (!req.isMultipart()) {
       throw new BadRequestException('Expected multipart/form-data');
     }
+
+    // F150: reject a bad/expired/used token BEFORE buffering any part of the body.
+    await this.tripsService.assertArrivalCmrLinkUsable(token);
 
     const parts: { mimetype: string; buffer: Buffer }[] = [];
     let scanId: string | null = null;

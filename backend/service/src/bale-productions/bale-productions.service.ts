@@ -265,6 +265,65 @@ export class BaleProductionsService {
   }
 
   /**
+   * Record the bales a baler operator confirmed when leaving a parcel
+   * (`POST /notifications/confirm-parcel-done`), IDEMPOTENTLY per assignment (F32).
+   *
+   * That endpoint is online-only with a 15 s client timeout and no idempotency
+   * key: when the server applied the request but the response was lost, the phone
+   * showed an error, the operator pressed the button again, and the unconditional
+   * INSERT doubled the day's production. The one-per-assignment key is stored in
+   * `farmtrack_session_id` (free TEXT, otherwise only written by the FarmTrack
+   * stub) as `parcel-confirm:<assignmentId>`, and the INSERT is a single
+   * `... WHERE NOT EXISTS` statement, so two concurrent retries also produce one
+   * row. Soft-deleted rows still count as "already recorded": an admin who removed
+   * the entry must not see it resurrected by a late retry.
+   *
+   * Operators are usually linked to the MACHINE (`users.assigned_machine_id`), not
+   * the daily task, hence the fallback to the machine's operator when the task has
+   * no `assigned_user_id` — same resolution the original inline INSERT used.
+   *
+   * @returns true when a row was inserted, false when this assignment was already
+   *          recorded (or there is no operator/parcel to attribute it to).
+   */
+  async recordParcelConfirmProduction(assignmentId: string, baleCount: number): Promise<boolean> {
+    if (!Number.isFinite(baleCount) || baleCount <= 0) return false;
+    const key = `parcel-confirm:${assignmentId}`;
+    const rows = (await this.drizzleProvider.db.execute(sql`
+      INSERT INTO bale_productions
+        (parcel_id, baler_id, operator_id, production_date, bale_count, end_time,
+         organization_id, farmtrack_session_id)
+      SELECT
+        ta.parcel_id,
+        ta.machine_id,
+        COALESCE(ta.assigned_user_id, mo.id),
+        (NOW() AT TIME ZONE 'Europe/Bucharest')::date,
+        ${Math.trunc(baleCount)},
+        now(),
+        ta.organization_id,
+        ${key}
+      FROM task_assignments ta
+      LEFT JOIN LATERAL (
+        SELECT mu.id
+        FROM users mu
+        WHERE mu.assigned_machine_id = ta.machine_id
+          AND mu.deleted_at IS NULL
+          AND mu.organization_id IS NOT DISTINCT FROM ta.organization_id
+        ORDER BY mu.updated_at DESC
+        LIMIT 1
+      ) mo ON TRUE
+      WHERE ta.id = ${assignmentId}::uuid
+        AND ta.parcel_id IS NOT NULL
+        AND COALESCE(ta.assigned_user_id, mo.id) IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM bale_productions bp
+           WHERE bp.farmtrack_session_id = ${key}
+        )
+      RETURNING id
+    `)) as unknown as { id: string }[];
+    return rows.length > 0;
+  }
+
+  /**
    * Soft-delete one production entry (admin correcting a mistaken row from the
    * baler's web page). Scoped to the caller's org so a foreign-org id resolves
    * to nothing. The BEFORE UPDATE sync_version trigger bumps the version, so the

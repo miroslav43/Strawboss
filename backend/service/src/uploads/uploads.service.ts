@@ -233,7 +233,18 @@ export class UploadsService {
     // runs as soon as we have PDF_MAGIC.length bytes and aborts the stream early;
     // a file shorter than that is re-checked after the pipeline (tiny → not a PDF).
     let head = Buffer.alloc(0);
-    const ws = createWriteStream(absolute);
+
+    // F149: write to a TEMP file and rename it into place only once the whole
+    // upload has been validated. With a caller-pinned `basename` (a scanId), a
+    // retry targets the SAME path as the earlier, perfectly good upload: opening
+    // the final path directly truncated that file the moment the retry started,
+    // and the error branches then unlinked it — so a flaky second attempt (or a
+    // hostile one carrying a known scanId) destroyed a stored document. Now the
+    // failure paths only ever touch their own temp file, and `rename` is atomic
+    // on the same filesystem, so a reader sees the old PDF or the new one, never
+    // a half-written one.
+    const tmp = `${absolute}.${randomUUID()}.tmp`;
+    const ws = createWriteStream(tmp);
 
     input.stream.on('data', (chunk: Buffer) => {
       bytesWritten += chunk.length;
@@ -254,7 +265,7 @@ export class UploadsService {
     try {
       await pipeline(input.stream, ws);
     } catch (err) {
-      await fsp.unlink(absolute).catch(() => {
+      await fsp.unlink(tmp).catch(() => {
         /* already gone */
       });
       if (err instanceof PayloadTooLargeException || err instanceof BadRequestException) throw err;
@@ -263,10 +274,19 @@ export class UploadsService {
 
     // Catches the file too small to trip the streaming check above.
     if (head.toString('latin1') !== PDF_MAGIC) {
-      await fsp.unlink(absolute).catch(() => {
+      await fsp.unlink(tmp).catch(() => {
         /* already gone */
       });
       throw new BadRequestException('File is not a valid PDF');
+    }
+
+    try {
+      await fsp.rename(tmp, absolute);
+    } catch (err) {
+      await fsp.unlink(tmp).catch(() => {
+        /* already gone */
+      });
+      throw new InternalServerErrorException(err instanceof Error ? err.message : 'Upload failed');
     }
 
     return {
