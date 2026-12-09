@@ -3,7 +3,7 @@ import { Redis } from 'ioredis';
 import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { REDIS_CONNECTION } from '../config/redis.config';
-import { currentClientIp } from './client-ip';
+import { currentClientIp } from '../common/http/client-ip-context';
 
 /**
  * Redis-backed brute-force protection for the public beneficiary PIN portal.

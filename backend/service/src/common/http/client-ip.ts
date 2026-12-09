@@ -8,6 +8,10 @@
  * the overlay that connects to the backend directly can still pick its own `ip`, see
  * `trustProxySetting` in main.ts / TRUSTED_PROXY). Loopback health probes carry no
  * X-Forwarded-For, so their `ip` stays 127.0.0.1.
+ *
+ * THE single client-address derivation: the rate-limit hook, the http log, the audit
+ * interceptor and the public-portal PIN/token throttles (via `client-ip-context.ts`)
+ * all read it. Do not add a second one that parses X-Real-IP / X-Forwarded-For.
  */
 
 interface IpCarrier {

@@ -13,7 +13,7 @@ import type { FastifyRequest } from 'fastify';
 import { TripRequestsService } from './trip-requests.service';
 import { TripsService } from '../trips/trips.service';
 import { PinThrottleGuard } from './pin-throttle.guard';
-import { ClientIpContextInterceptor } from './client-ip';
+import { ClientIpContextInterceptor } from '../common/http/client-ip-context';
 import { TokenThrottleGuard } from './token-throttle.guard';
 import { Public } from '../auth';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';

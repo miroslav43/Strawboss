@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { PinThrottleService } from './pin-throttle.service';
-import { clientIpFromRequest } from './client-ip';
+import { clientIpKeyOf } from '../common/http/client-ip-context';
 
 /**
  * Applied to the public arrival-CMR routes (`GET`/`POST /public/cmr/:token`).
@@ -27,10 +27,10 @@ export class TokenThrottleGuard implements CanActivate {
     const req = ctx.switchToHttp().getRequest<{
       params?: Record<string, string>;
       ip?: string;
-      headers?: Record<string, unknown>;
+      socket?: { remoteAddress?: string };
     }>();
     const params = req.params ?? {};
-    const ip = clientIpFromRequest(req);
+    const ip = clientIpKeyOf(req);
     await this.throttle.assertAllowed(TokenThrottleGuard.NAMESPACE, params.token ?? '', ip);
     return true;
   }

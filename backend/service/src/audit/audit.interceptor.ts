@@ -9,6 +9,7 @@ import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { Observable, tap } from 'rxjs';
 import { AuditService } from './audit.service';
+import { clientIpOf } from '../common/http/client-ip';
 
 /** HTTP methods considered mutations. */
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -37,10 +38,11 @@ export class AuditInterceptor implements NestInterceptor {
       | { id: string; email: string; role: string }
       | undefined;
     const userId = user?.id ?? null;
-    const ipAddress: string | null =
-      (request.ip as string) ??
-      (request.headers?.['x-forwarded-for'] as string) ??
-      null;
+    // The one client-address source (request.ip under trustProxy — see
+    // common/http/client-ip.ts). The raw X-Forwarded-For fallback is gone: its first
+    // hop is client-controlled.
+    const clientIp = clientIpOf(request as { ip?: string; socket?: { remoteAddress?: string } });
+    const ipAddress: string | null = clientIp === 'unknown' ? null : clientIp;
 
     // Derive table name from the route (first path segment after /api or /)
     const segments = route.replace(/^\/api\//, '/').split('/').filter(Boolean);

@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { PinThrottleService } from './pin-throttle.service';
-import { clientIpFromRequest } from './client-ip';
+import { clientIpKeyOf } from '../common/http/client-ip-context';
 
 /**
  * Applied to the public beneficiary PIN routes (verify + submit). Rejects with 429
@@ -15,10 +15,12 @@ export class PinThrottleGuard implements CanActivate {
     const req = ctx.switchToHttp().getRequest<{
       params?: Record<string, string>;
       ip?: string;
-      headers?: Record<string, unknown>;
+      socket?: { remoteAddress?: string };
     }>();
     const params = req.params ?? {};
-    const ip = clientIpFromRequest(req);
+    // Same address source as the rate-limit hook and the http log (request.ip under
+    // trustProxy), as a per-IP counter key.
+    const ip = clientIpKeyOf(req);
     await this.throttle.assertAllowed(params.slug ?? '', params.beneficiarySlug ?? '', ip);
     return true;
   }
