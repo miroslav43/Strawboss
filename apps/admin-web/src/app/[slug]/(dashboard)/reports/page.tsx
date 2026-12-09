@@ -17,6 +17,8 @@ import { ReportKpiRow } from '@/components/features/reports/ReportKpiRow';
 import { FarmReportTab } from '@/components/features/reports/FarmReportTab';
 import { FieldReportTab } from '@/components/features/reports/FieldReportTab';
 import { DepotReportTab } from '@/components/features/reports/DepotReportTab';
+import { TripsReportTab } from '@/components/features/reports/TripsReportTab';
+import { AuxTripsReportTab } from '@/components/features/reports/AuxTripsReportTab';
 import { RankingsTab } from '@/components/features/reports/RankingsTab';
 import { KmPerTruckTab } from '@/components/features/reports/KmPerTruckTab';
 import { KmPerOperatorTab } from '@/components/features/reports/KmPerOperatorTab';
@@ -33,6 +35,7 @@ import { useI18n } from '@/lib/i18n';
 import { useLocaleFormat } from '@/lib/use-locale-format';
 import { useSeason, useSeasonParam } from '@/lib/season';
 import { useFeatures } from '@/hooks/useFeatures';
+import { useIsDispatcher } from '@/hooks/useIsDispatcher';
 import { ExportButton } from '@/components/shared/ExportButton';
 import type { FeatureKey } from '@strawboss/types';
 
@@ -40,6 +43,8 @@ type Tab =
   | 'farms'
   | 'fields'
   | 'depots'
+  | 'tripsReport'
+  | 'auxTripsReport'
   | 'rankings'
   | 'costs'
   | 'operators'
@@ -54,10 +59,20 @@ type Tab =
  * and per-truck, and that flag exists for organizations that must not track
  * individual people.
  */
-const TABS: { id: Tab; labelKey: string; feature?: FeatureKey }[] = [
+const TABS: { id: Tab; labelKey: string; feature?: FeatureKey; dispatcherOnly?: boolean }[] = [
   { id: 'farms', labelKey: 'reports.tabs.farms' },
   { id: 'fields', labelKey: 'reports.tabs.fields' },
   { id: 'depots', labelKey: 'reports.tabs.depots' },
+  // The two ledgers sit together, right after the stock report they feed.
+  // `aux.requests` already exists in the registry: an organization without the
+  // auxiliary module has no aux transports to report on.
+  { id: 'tripsReport', labelKey: 'reports.tabs.tripsReport' },
+  {
+    id: 'auxTripsReport',
+    labelKey: 'reports.tabs.auxTripsReport',
+    feature: 'aux.requests',
+    dispatcherOnly: true,
+  },
   { id: 'rankings', labelKey: 'reports.tabs.rankings' },
   { id: 'costs', labelKey: 'reports.tabs.costs', feature: 'costs.report' },
   { id: 'operators', labelKey: 'reports.tabs.operators', feature: 'analytics.report_operators' },
@@ -98,14 +113,26 @@ export default function ReportsPage() {
   const fmt = useLocaleFormat();
   const [tab, setTab] = useState<Tab>('farms');
   const { isEnabled, ready } = useFeatures();
+  const { isDispatcher } = useIsDispatcher();
 
   /*
    * `ready` matters here: useFeatures is fail-open while the profile loads, so
    * without it the strip would render every tab and then visibly reflow.
    */
   const visibleTabs = useMemo(
-    () => (ready ? TABS.filter((x) => !x.feature || isEnabled(x.feature)) : TABS),
-    [ready, isEnabled],
+    () =>
+      ready
+        ? TABS.filter(
+            (x) =>
+              (!x.feature || isEnabled(x.feature)) &&
+              // `GET /trip-requests` is @Roles(admin, dispatcher) while the rest
+              // of this page is not. Hiding the tab means the query is never
+              // fired at all, rather than painting a red 403 panel — the same
+              // reasoning as the aux section on /trips.
+              (!x.dispatcherOnly || isDispatcher),
+          )
+        : TABS,
+    [ready, isEnabled, isDispatcher],
   );
 
   // The panels are separate `{tab === 'x' && ...}` blocks, not driven by the
@@ -252,9 +279,7 @@ export default function ReportsPage() {
       header: t('reports.costs.total'),
       sortable: true,
       render: (row) => (
-        <span className="font-semibold text-neutral-800">
-          {fmt.number.format(row.totalCost)}
-        </span>
+        <span className="font-semibold text-neutral-800">{fmt.number.format(row.totalCost)}</span>
       ),
     },
   ];
@@ -518,6 +543,10 @@ export default function ReportsPage() {
             isError={depotQuery.isError}
           />
         )}
+
+        {tab === 'tripsReport' && <TripsReportTab dateFrom={dateFrom} dateTo={dateTo} />}
+
+        {tab === 'auxTripsReport' && <AuxTripsReportTab dateFrom={dateFrom} dateTo={dateTo} />}
 
         {tab === 'rankings' && (
           <RankingsTab

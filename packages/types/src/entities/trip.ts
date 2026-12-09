@@ -14,6 +14,38 @@ export enum TripStatus {
 }
 
 /**
+ * Display/sort order of the trip ladder — the mirror of `AUX_STAGE_ORDER` below.
+ *
+ * A trip's status column has to sort by LIFECYCLE, not by string. `DataTable`
+ * (admin-web) compares `row[sortKey]` directly with no accessor, so sorting on
+ * the enum value orders it alphabetically — "anulată, contestată, finalizată,
+ * încărcată…" — which tells the reader nothing. Consumers flatten
+ * `TRIP_STATUS_ORDER.indexOf(status)` onto the row and sort on that instead.
+ *
+ * `cancelled` and `disputed` sit at the end deliberately: they are exits from
+ * the ladder, not steps along it, and a report reads better with the dead rows
+ * gathered at one end.
+ */
+export const TRIP_STATUS_ORDER: readonly TripStatus[] = [
+  TripStatus.planned,
+  TripStatus.loading,
+  TripStatus.loaded,
+  TripStatus.in_transit,
+  TripStatus.arrived,
+  TripStatus.delivering,
+  TripStatus.delivered,
+  TripStatus.completed,
+  TripStatus.disputed,
+  TripStatus.cancelled,
+] as const;
+
+/** Lifecycle ordinal for a trip status. Unknown statuses sort last, never to 0. */
+export function tripStatusOrder(status: TripStatus | string): number {
+  const i = TRIP_STATUS_ORDER.indexOf(status as TripStatus);
+  return i === -1 ? TRIP_STATUS_ORDER.length : i;
+}
+
+/**
  * Auxiliary (external, one-time) trucks have a collapsed 3-status lifecycle:
  * `planned → loaded → completed`. There is no depart/arrive/deliver — the loader
  * finishing the load lands the trip on `loaded`, and it completes once the

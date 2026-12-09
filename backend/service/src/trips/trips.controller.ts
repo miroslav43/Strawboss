@@ -77,6 +77,14 @@ export class TripsController {
     // truncate BEFORE their filter runs and silently drop, e.g., a truck that
     // has been in_transit since Monday from the Command Center. Fix those
     // callers to filter server-side first; only then is a limit safe to add.
+    //
+    // `pageSize`/`offset` are the opt-in pagination that `limit` could not be.
+    // The names are NEW on purpose — no existing caller sends either, so an
+    // omitted `pageSize` leaves the response byte-identical to what the ~30
+    // fleet phones and every admin page get today (LIMIT 1000, no total_count).
+    // Only the reports ledger passes them, to walk a whole season.
+    @Query('pageSize') pageSize?: string,
+    @Query('offset') offset?: string,
   ) {
     return this.tripsService.list(user.organizationId, {
       status,
@@ -89,6 +97,11 @@ export class TripsController {
       include,
       isAuxiliary,
       search,
+      // Left undefined when absent, which is what selects the unpaged path.
+      // `Number(undefined)` is NaN and clampInt would fall back anyway, but an
+      // explicit undefined keeps `paged` honest in the service.
+      pageSize: pageSize === undefined ? undefined : Number(pageSize),
+      offset: offset === undefined ? undefined : Number(offset),
     });
   }
 

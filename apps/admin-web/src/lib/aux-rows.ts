@@ -56,6 +56,20 @@ export function buildAuxRow(request: TripRequest): AuxRow {
     neededDate: request.neededDate ?? null,
     tripNumber: request.tripNumber ?? null,
     createdAt: request.createdAt,
+    // Sort mirrors for the three columns the report needs sortable and the
+    // working table never did. They recompose exactly what the cell renders,
+    // minus translation — sorting on the raw crop/locality is honest, whereas
+    // sorting on a nested object (or on a field the cell falls back away from)
+    // would order the table by something the reader cannot see.
+    cropSort: request.cropType ?? null,
+    pickupSort:
+      [
+        request.tripSourceParcelName ?? request.sourceParcelName,
+        request.tripSourceDepotName ?? request.sourceDepotName,
+      ]
+        .filter(Boolean)
+        .join(' · ') || null,
+    destinationSort: request.destinationLocality ?? null,
   };
 }
 

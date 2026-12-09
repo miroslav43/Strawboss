@@ -1,8 +1,10 @@
 'use client';
 
+import { useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { Trash2 } from 'lucide-react';
 import type { Trip } from '@strawboss/types';
+import { tripStatusOrder } from '@strawboss/types';
 import { useDeleteTrip } from '@strawboss/api';
 import { StatusBadge } from '@/components/shared/StatusBadge';
 import { DataTable, type Column } from '@/components/shared/DataTable';
@@ -20,8 +22,20 @@ import { cn } from '@/lib/utils';
  * alias adds the signature without copying the shape — the previous approach
  * (a hand-rolled snake_case `TripRow`) drifted from the real row and is what
  * hid `externalDriverName` / `isAuxiliary` from the table.
+ *
+ * The `*Sort` fields are flat mirrors of what the cells DISPLAY, added because
+ * `DataTable` compares `row[sortKey]` with no accessor. Sorting the Șofer column
+ * on the raw `driverName` would order an auxiliary trip by NULL while showing
+ * `externalDriverName`; sorting Stare on the enum string would order it
+ * alphabetically. Same pattern as `buildAuxRow` in `lib/aux-rows.ts`.
  */
-type TripRow = Trip & Record<string, unknown>;
+type TripRow = Trip &
+  Record<string, unknown> & {
+    statusOrder: number;
+    truckSort: string;
+    driverSort: string;
+    sourceSort: string;
+  };
 
 type TFunc = (key: string) => string;
 
@@ -43,23 +57,29 @@ function buildColumns(t: TFunc, localeTag: string): Column<TripRow>[] {
       ),
     },
     {
-      key: 'status',
+      // Lifecycle ordinal, not the enum string — otherwise the column sorts
+      // "anulată, contestată, finalizată…" which orders nothing meaningful.
+      key: 'statusOrder',
       header: t('trips_list.colStatus'),
+      sortable: true,
       render: (row) => <StatusBadge status={row.status} />,
     },
     {
-      key: 'truckPlate',
+      key: 'truckSort',
       header: t('trips_list.colTruck'),
+      sortable: true,
       render: (row) => <span className="text-xs text-neutral-700">{truckLabel(row)}</span>,
     },
     {
-      key: 'driverName',
+      key: 'driverSort',
       header: t('trips_list.colDriver'),
+      sortable: true,
       render: (row) => <span className="text-xs text-neutral-700">{driverLabel(row)}</span>,
     },
     {
-      key: 'sourceParcelName',
+      key: 'sourceSort',
       header: t('trips_list.colSource'),
+      sortable: true,
       render: (row) => (
         <div className="min-w-0">
           <p className="truncate text-xs text-neutral-700">{sourceLabel(row)}</p>
@@ -72,6 +92,7 @@ function buildColumns(t: TFunc, localeTag: string): Column<TripRow>[] {
     {
       key: 'destinationName',
       header: t('trips_list.colDestination'),
+      sortable: true,
       render: (row) => (
         <div className="min-w-0">
           <p className="truncate text-xs text-neutral-700">{row.destinationName ?? EMPTY}</p>
@@ -129,7 +150,20 @@ export function TripList({ trips, canDelete = false, emptyMessage }: TripListPro
   const fmt = useLocaleFormat();
   const deleteTrip = useDeleteTrip(apiClient);
 
-  const rows = trips as TripRow[];
+  // Sort mirrors, computed once per data change. `EMPTY` ('—') is what the
+  // label helpers return for a missing value, and it sorts after real names in
+  // ascending order — which is where "no driver yet" belongs.
+  const rows = useMemo<TripRow[]>(
+    () =>
+      trips.map((trip) => ({
+        ...trip,
+        statusOrder: tripStatusOrder(trip.status),
+        truckSort: truckLabel(trip),
+        driverSort: driverLabel(trip),
+        sourceSort: sourceLabel(trip),
+      })) as TripRow[],
+    [trips],
+  );
 
   const columns: Column<TripRow>[] = [
     ...buildColumns(t, fmt.tag),
