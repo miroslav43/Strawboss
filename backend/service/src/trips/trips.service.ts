@@ -36,7 +36,7 @@ import {
   type UserRole,
   type PublicArrivalCmrInfo,
 } from '@strawboss/types';
-import { QUEUE_CMR_GENERATION } from '../jobs/queues';
+import { QUEUE_CMR_GENERATION, RETRYING_JOB_OPTIONS } from '../jobs/queues';
 import { CmrScansService } from '../cmr-scans/cmr-scans.service';
 import type { SqlExecutor } from '../documents/documents.service';
 import type {
@@ -838,7 +838,8 @@ export class TripsService implements OnModuleInit {
   private async enqueueCmr(tripId: string, orgId: string | null, stage: 1 | 2): Promise<void> {
     try {
       await withDeadline(
-        this.cmrQueue.add('generate', { tripId, orgId, stage }),
+        // F64: 3 attempts with backoff — rendering overwrites the same document.
+        this.cmrQueue.add('generate', { tripId, orgId, stage }, { ...RETRYING_JOB_OPTIONS }),
         CMR_ENQUEUE_DEADLINE_MS,
         'CMR enqueue',
       );

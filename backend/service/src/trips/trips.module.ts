@@ -10,6 +10,8 @@ import {
   QUEUE_TRUCK_IDLE_CHECK,
   QUEUE_TRIP_AUTOCOMPLETE,
   QUEUE_STALE_PLAN_SWEEP,
+  DEFAULT_JOB_OPTIONS,
+  RETRYING_JOB_OPTIONS,
 } from '../jobs/queues';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { DeliveryDestinationsModule } from '../delivery-destinations/delivery-destinations.module';
@@ -20,7 +22,12 @@ import { CmrScansModule } from '../cmr-scans/cmr-scans.module';
 @Module({
   imports: [
     BullModule.registerQueue(
-      { name: QUEUE_CMR_GENERATION },
+      // F64: this module's OWN cmr-generation queue instance does not inherit the
+      // JobsModule defaults — repeat the retry policy (enqueueCmr also passes it).
+      {
+        name: QUEUE_CMR_GENERATION,
+        defaultJobOptions: { ...DEFAULT_JOB_OPTIONS, ...RETRYING_JOB_OPTIONS },
+      },
       { name: QUEUE_TRUCK_IDLE_CHECK },
       { name: QUEUE_TRIP_AUTOCOMPLETE },
       { name: QUEUE_STALE_PLAN_SWEEP },

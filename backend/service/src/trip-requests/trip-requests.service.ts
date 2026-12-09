@@ -26,7 +26,11 @@ import { SeasonsService } from '../seasons/seasons.service';
 import { TaskAssignmentsService } from '../task-assignments/task-assignments.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import type { Queue } from 'bullmq';
-import { QUEUE_MESSAGE_SEND, QUEUE_COMANDA_GENERATION } from '../jobs/queues';
+import {
+  QUEUE_MESSAGE_SEND,
+  QUEUE_COMANDA_GENERATION,
+  RETRYING_JOB_OPTIONS,
+} from '../jobs/queues';
 import { MESSAGING_SERVICE, type IMessagingService } from '../messaging/messaging.tokens';
 import { messageTemplates } from '../messaging/message-templates';
 import { MessageKind, RequestStatus, TripStatus, normalizeLocale } from '@strawboss/types';
@@ -471,10 +475,12 @@ export class TripRequestsService {
     // Dispatch the detailed transport-confirmation email (driver + requester) and
     // the driver SMS asynchronously — the route/map/distance rendering happens in
     // the processor so confirm() stays fast.
+    // F64: retried with backoff (the fan-out is idempotent per recipient via
+    // `dedupeSince`); retention comes from the shared DEFAULT_JOB_OPTIONS.
     await this.messageQueue.add(
       'transport-confirmation',
       { requestId: id, depotId, parcelId },
-      { removeOnComplete: true, attempts: 1 },
+      { ...RETRYING_JOB_OPTIONS },
     );
 
     return updated[0];
@@ -895,7 +901,7 @@ export class TripRequestsService {
             depotId: (touchesSource ? nextDepotId : req.sourceDepotId) ?? undefined,
             parcelId: (touchesSource ? nextParcelId : req.sourceParcelId) ?? undefined,
           },
-          { removeOnComplete: true, attempts: 1 },
+          { ...RETRYING_JOB_OPTIONS },
         );
         resent = true;
       } catch (err) {
@@ -1091,7 +1097,7 @@ export class TripRequestsService {
     await this.messageQueue.add(
       'aviz-uploaded',
       { requestId, fileUrl: saved.url },
-      { removeOnComplete: true, attempts: 1 },
+      { ...RETRYING_JOB_OPTIONS },
     );
     // Return the freshly-inserted row projected to camelCase (matches GET :id/aviz).
     // 'system' is not the super_admin sentinel, so DocumentsService.list always
