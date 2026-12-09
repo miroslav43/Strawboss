@@ -39,6 +39,9 @@ export const hu: CatalogShape<typeof en> = {
       'A bejelentkezés átmenetileg nem elérhető. Próbáld újra néhány másodperc múlva.',
     stageNotEditable: 'Ez a fuvar már elindult vagy lezárult, ezért többé nem módosítható.',
     stageChangedMidEdit: 'A fuvar közben rakodásba lépett. Töltsd újra az oldalt.',
+    tooManyRequests: 'Túl sok próbálkozás. Próbáld újra egy kis idő múlva.',
+    internalError:
+      'Hiba történt a szerver oldalán. Próbáld újra; ha ismétlődik, add meg a kérés azonosítóját az ügyfélszolgálatnak.',
   },
   push: {
     meteoAlert: {

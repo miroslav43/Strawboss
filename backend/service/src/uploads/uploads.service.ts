@@ -175,7 +175,7 @@ export class UploadsService {
         /* already gone */
       });
       if (err instanceof PayloadTooLargeException) throw err;
-      throw new InternalServerErrorException(err instanceof Error ? err.message : 'Upload failed');
+      throw new InternalServerErrorException('Upload failed', { cause: err });
     }
 
     // URL is relative to the API origin so mobile/admin can use their normal
@@ -269,7 +269,7 @@ export class UploadsService {
         /* already gone */
       });
       if (err instanceof PayloadTooLargeException || err instanceof BadRequestException) throw err;
-      throw new InternalServerErrorException(err instanceof Error ? err.message : 'Upload failed');
+      throw new InternalServerErrorException('Upload failed', { cause: err });
     }
 
     // Catches the file too small to trip the streaming check above.
@@ -403,9 +403,9 @@ export class UploadsService {
     try {
       await fsp.writeFile(absolute, output);
     } catch (err) {
-      throw new InternalServerErrorException(
-        err instanceof Error ? err.message : 'Failed to write avatar',
-      );
+      // The raw fs error names server paths — it goes to the log via `cause`,
+      // never into the response (F138).
+      throw new InternalServerErrorException('Failed to write avatar', { cause: err });
     }
 
     const version = Date.now();
@@ -460,7 +460,7 @@ export class UploadsService {
         /* already gone */
       });
       if (err instanceof PayloadTooLargeException) throw err;
-      throw new InternalServerErrorException(err instanceof Error ? err.message : 'Upload failed');
+      throw new InternalServerErrorException('Upload failed', { cause: err });
     }
 
     return {
@@ -516,7 +516,7 @@ export class UploadsService {
         /* already gone */
       });
       if (err instanceof PayloadTooLargeException) throw err;
-      throw new InternalServerErrorException(err instanceof Error ? err.message : 'Upload failed');
+      throw new InternalServerErrorException('Upload failed', { cause: err });
     }
 
     const version = Date.now();

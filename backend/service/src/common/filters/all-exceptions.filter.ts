@@ -12,6 +12,7 @@ import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { DEFAULT_LOCALE, normalizeLocale, type Locale } from '@strawboss/types';
 import { tServer } from '../i18n';
+import { pathWithoutQuery } from '../http/url-path';
 
 /**
  * The locale to translate an error's `message` into.
@@ -41,7 +42,7 @@ import { tServer } from '../i18n';
  * `normalizeLocale` already treats a missing/unparseable value as
  * `DEFAULT_LOCALE`, so this never throws.
  */
-function resolveLocale(request: {
+export function resolveLocale(request: {
   user?: { locale?: string };
   headers?: Record<string, unknown>;
 }): Locale {
@@ -51,6 +52,33 @@ function resolveLocale(request: {
     return normalizeLocale(acceptLanguage.split(',')[0]);
   }
   return DEFAULT_LOCALE;
+}
+
+/** Nest's own text for a request that matched no route: `Cannot GET /x`. */
+const NO_ROUTE_RE = /^Cannot (GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /;
+
+/**
+ * 4xx responses that carry no operational signal and must not reach logs/web/warn:
+ *  - 404 for a path no controller owns (vulnerability scanners probing /.env,
+ *    /api/phpinfo.php, SSRF URLs — no legitimate client ever hits an unrouted
+ *    path);
+ *  - a JSON content-type with an empty body (Fastify's own 400 for the same scans);
+ *  - any rejection of the loopback auth self-probe (GET /health/auth-probe with a
+ *    deliberately invalid token, every ~10 s per replica).
+ */
+function isRoutineClientNoise(
+  statusCode: number,
+  message: string,
+  path: string,
+  request: { socket?: { remoteAddress?: string } },
+): boolean {
+  if (statusCode === 404 && NO_ROUTE_RE.test(message)) return true;
+  if (statusCode === 400 && message.startsWith('Body cannot be empty')) return true;
+  if (path.startsWith('/api/v1/health/')) {
+    const addr = request.socket?.remoteAddress;
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  }
+  return false;
 }
 
 @Catch()
@@ -72,6 +100,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       requestId?: string;
       headers?: Record<string, unknown>;
       user?: { locale?: string };
+      socket?: { remoteAddress?: string };
     }>();
     const locale = resolveLocale(request);
 
@@ -93,6 +122,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
      */
     let code: string | undefined;
     let feature: string | undefined;
+    /** The raw message of an unexpected (non-Http) exception — log only, never sent. */
+    let internalDetail: string | undefined;
 
     if (exception instanceof HttpException) {
       statusCode = exception.getStatus();
@@ -149,8 +180,17 @@ export class AllExceptionsFilter implements ExceptionFilter {
         if (typeof resp.code === 'string') code = resp.code;
         if (typeof resp.feature === 'string') feature = resp.feature;
       }
-    } else if (exception instanceof Error) {
-      message = exception.message;
+    } else {
+      /*
+       * An exception that is NOT an HttpException is a bug or an infrastructure
+       * failure (a driver error, a TypeError, a timeout). Its `message` is for
+       * the log, never for the caller: a postgres.js error carries column and
+       * constraint names, a network error carries internal hostnames. The client
+       * gets a generic, localized 500 plus the request id to quote; the real
+       * message and stack go to the log below.
+       */
+      message = tServer(locale, 'errors.internalError');
+      internalDetail = exception instanceof Error ? exception.message : String(exception);
     }
 
     const requestId =
@@ -158,16 +198,36 @@ export class AllExceptionsFilter implements ExceptionFilter {
       (typeof request.headers?.['x-request-id'] === 'string'
         ? request.headers['x-request-id']
         : undefined);
-    const path = request.url ?? '';
+    const path = pathWithoutQuery(request.url);
 
     if (statusCode >= 500) {
-      this.winston.error(message, {
+      // The ONE place a 5xx is logged (the old LoggingInterceptor wrote a second
+      // copy of every one — 289 duplicated pairs in a week). For an unexpected
+      // exception the real message is `internalDetail`; `message` is the generic
+      // text the caller gets.
+      this.winston.error(internalDetail ?? message, {
         context: 'AllExceptionsFilter',
         statusCode,
         error,
         path,
         requestId,
         ...(details ? { details } : {}),
+        ...(internalDetail !== undefined && exception instanceof Error
+          ? {
+              errName: exception.name,
+              errCode: (exception as { code?: unknown }).code,
+            }
+          : {}),
+        // An HttpException built with `{ cause }` keeps the underlying error out of
+        // the response (generic message) but in the log.
+        ...(exception instanceof HttpException && exception.cause !== undefined
+          ? {
+              cause:
+                exception.cause instanceof Error
+                  ? exception.cause.message
+                  : String(exception.cause),
+            }
+          : {}),
         stack: exception instanceof Error ? exception.stack : undefined,
       });
     } else {
@@ -175,7 +235,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       // Without it a 400 logged only "Internal server error" and we could not tell
       // WHICH field a phone had got wrong — the exact hole that left a loader
       // operator staring at a server-crash dialog with nobody able to explain it.
-      this.winston.warn(message, {
+      const meta = {
         context: 'AllExceptionsFilter',
         statusCode,
         error,
@@ -186,7 +246,15 @@ export class AllExceptionsFilter implements ExceptionFilter {
         // logs/web/warn/ without adding a bespoke log line at every gate.
         ...(code ? { code } : {}),
         ...(feature ? { feature } : {}),
-      });
+      };
+      if (isRoutineClientNoise(statusCode, message, path, request)) {
+        // Internet scanners (404 "Cannot GET /.env"), empty-body probes and our own
+        // loopback auth probe: 310+ chronic warns per week that buried every real
+        // signal (F129). They stay in logs/web/all via debug and in the http log.
+        this.winston.debug(message, meta);
+      } else {
+        this.winston.warn(message, meta);
+      }
     }
 
     void reply.status(statusCode).send({

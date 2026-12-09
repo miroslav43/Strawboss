@@ -57,6 +57,13 @@ export const en = {
      *  BETWEEN the stage check and the write, so the edit was refused rather
      *  than half-applied. */
     stageChangedMidEdit: 'The transport started loading in the meantime. Reload the page.',
+    /** common/rate-limit — the Fastify throttle hook (login resolve, fleet check-in,
+     *  public portal / CMR link) answered 429; `Retry-After` carries the wait. */
+    tooManyRequests: 'Too many attempts. Try again in a little while.',
+    /** all-exceptions.filter.ts — generic text for an unexpected (non-Http) exception.
+     *  The raw message goes to the log only; the caller quotes the request id. */
+    internalError:
+      'Something went wrong on our side. Try again; if it persists, give the support team the request id.',
   },
   push: {
     /** meteo-alert-notifier.service.ts — ONE alert in this run. */

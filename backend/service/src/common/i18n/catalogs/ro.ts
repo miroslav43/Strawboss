@@ -43,6 +43,9 @@ export const ro: CatalogShape<typeof en> = {
     stageNotEditable:
       'Această cursă a început deja sau este finalizată și nu mai poate fi modificată.',
     stageChangedMidEdit: 'Cursa a intrat în încărcare între timp. Reîncarcă pagina.',
+    tooManyRequests: 'Prea multe încercări. Încearcă din nou peste puțin timp.',
+    internalError:
+      'A apărut o eroare pe server. Încearcă din nou; dacă persistă, dă echipei de suport codul cererii.',
   },
   push: {
     meteoAlert: {

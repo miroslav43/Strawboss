@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import sharp from 'sharp';
 
 /** Downscale target — matches the on-device compression in cmrScanUpload.ts. */
@@ -30,7 +30,7 @@ export class ImagesToPdfService {
    */
   async renderImagesToPdf(images: Buffer[]): Promise<Buffer> {
     if (images.length === 0) {
-      throw new Error('renderImagesToPdf: no pages to render');
+      throw new BadRequestException('No pages to render');
     }
 
     let pageDivs: string[];
@@ -46,7 +46,12 @@ export class ImagesToPdfService {
         }),
       );
     } catch (err) {
-      throw new Error(err instanceof Error ? `Invalid image: ${err.message}` : 'Invalid image');
+      // A photo sharp cannot decode is the CALLER's fault: 400, not a 5xx the
+      // phone's outbox would retry forever. Same wording as the avatar path.
+      throw new BadRequestException(
+        err instanceof Error ? `Invalid image: ${err.message}` : 'Invalid image',
+        { cause: err },
+      );
     }
 
     const html = `<!doctype html>
