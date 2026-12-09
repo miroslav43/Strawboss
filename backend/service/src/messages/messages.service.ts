@@ -55,7 +55,8 @@ export class MessagesService {
 
   async retry(orgId: string, id: string): Promise<{ ok: true }> {
     const rows = (await this.drizzleProvider.db.execute(
-      sql`SELECT id, channel, kind, to_address AS "to", subject, body, html
+      sql`SELECT id, channel, kind, to_address AS "to", subject, body, html,
+                 organization_id AS "organizationId", trip_request_id AS "tripRequestId"
           FROM outbound_messages
           WHERE id = ${id}::uuid AND organization_id = ${orgId}::uuid
           LIMIT 1`,
@@ -67,6 +68,8 @@ export class MessagesService {
       subject: string | null;
       body: string;
       html: string | null;
+      organizationId: string | null;
+      tripRequestId: string | null;
     }[];
     const row = rows[0];
     if (!row) throw new NotFoundException('Message not found');
@@ -102,7 +105,7 @@ export class MessagesService {
 
     // F109: the outbox stores no attachment bytes — rebuild them (aviz PDF) or refuse,
     // never re-send an email that says "PDF attached" without the PDF.
-    const att = await loadRetryAttachments(this.config, row.kind, row.body, row.html);
+    const att = await loadRetryAttachments(this.config, this.drizzleProvider.db, row);
     if (att.required && !att.attachments) throw new BadRequestException(RETRY_ATTACHMENT_MISSING);
 
     const result = await postResendEmail(key, from, {
