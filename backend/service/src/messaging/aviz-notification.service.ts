@@ -14,7 +14,11 @@ import {
 import { messageTemplates } from './message-templates';
 import { normalizeRoPhone } from './phone';
 import { MessageKind, DEFAULT_LOCALE, isLocale, type Locale } from '@strawboss/types';
-import { signUploadUrl, UPLOADS_URL_PREFIX } from '../uploads/uploads-signing';
+import {
+  signUploadUrl,
+  UPLOADS_EXTERNAL_LINK_TTL_SEC,
+  UPLOADS_URL_PREFIX,
+} from '../uploads/uploads-signing';
 import { resolveUploadsRoot } from '../uploads/uploads.service';
 
 interface NotifyRecipientRow {
@@ -98,9 +102,15 @@ export class AvizNotificationService {
     )) as unknown as { name: string }[];
     const orgName = orgRows[0]?.name ?? 'StrawBoss';
 
-    // Absolute, signed, no-auth download link (valid ~7 days). The egress
-    // interceptor only signs HTTP responses, so we sign here (as fleet.service does).
-    const downloadUrl = `${this.publicWebBaseUrl()}${signUploadUrl(fileUrl, this.jwtSecret, Date.now())}`;
+    // Absolute, signed, no-auth download link (valid ~7 days — the external-link
+    // TTL, passed explicitly: the default is the short 24 h response TTL). The
+    // egress interceptor only signs HTTP responses, so we sign here.
+    const downloadUrl = `${this.publicWebBaseUrl()}${signUploadUrl(
+      fileUrl,
+      this.jwtSecret,
+      Date.now(),
+      UPLOADS_EXTERNAL_LINK_TTL_SEC,
+    )}`;
 
     // Read the PDF from the shared uploads bind-mount to attach to the email.
     // The stored fileUrl is `/api/v1/uploads/avize/<uuid>.pdf` (no query).

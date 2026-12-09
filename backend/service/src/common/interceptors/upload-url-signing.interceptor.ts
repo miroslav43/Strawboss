@@ -15,9 +15,9 @@ import {
  * signature — closing the unauthenticated-file-access hole while keeping plain
  * `<img src>` working. Egress-only: stored DB values are never mutated.
  *
- * The response TTL (24 h, F101) is passed EXPLICITLY here rather than being the
- * default of `signUploadUrl`: the other callers (aviz e-mail/SMS link, OTA APK URL)
- * hand the link to someone with no session and keep the 7-day default.
+ * The response TTL (24 h, F101) is passed EXPLICITLY here even though it is also
+ * the default of `signUploadUrl`; only the callers that hand the link to someone
+ * with no session (aviz e-mail/SMS link, OTA APK URL) pass the 7-day TTL.
  */
 @Injectable()
 export class UploadUrlSigningInterceptor implements NestInterceptor {

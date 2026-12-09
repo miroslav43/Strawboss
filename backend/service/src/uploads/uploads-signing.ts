@@ -22,19 +22,21 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 export const UPLOADS_URL_PREFIX = '/api/v1/uploads/';
 
 /**
- * Validity window of a URL minted for an API RESPONSE (UploadUrlSigningInterceptor
- * passes it explicitly): the client that gets it is signed in and re-fetches the
- * row, so 24 h is plenty. Was 7 days; links already issued keep their own `exp`
- * and stay valid until it passes.
+ * Validity window of a URL minted for an API RESPONSE or any other signed-in use
+ * (UploadUrlSigningInterceptor, the documents download redirect): the client that
+ * gets it is signed in and re-fetches the row, so 24 h is plenty. Was 7 days;
+ * links already issued keep their own `exp` and stay valid until it passes.
+ *
+ * It is the DEFAULT of `signUploadUrl`, so a new call site that forgets to choose
+ * fails SAFE (a short-lived link), never silently minting a week-long bearer URL.
  */
 export const UPLOADS_RESPONSE_TTL_SEC = 24 * 60 * 60; // 24 hours
 /**
  * Validity window of a link that leaves the app and is opened later by a person
- * with no session (the aviz download link in the beneficiary's e-mail/SMS, the OTA
- * APK URL). It is ALSO the DEFAULT of `signUploadUrl`, so a call site that passes no
- * `ttlSec` keeps its historical 7-day behaviour — shortening the default silently cut
- * the life of those links to 24 h. It is the old TTL and the ceiling verification
- * accepts.
+ * with no session. Passed EXPLICITLY, and only, by: the aviz download link in the
+ * beneficiary's e-mail/SMS (AvizNotificationService) and the OTA / Tailscale APK
+ * URL handed to a fleet device (FleetService.signApkUrl). It is the old TTL and the
+ * ceiling verification accepts.
  */
 export const UPLOADS_EXTERNAL_LINK_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 /**
@@ -145,12 +147,15 @@ export function isUploadUrl(url: string): boolean {
  * (`configureUploadsSigning`); once one is, it wins — so call sites that still
  * pass the JWT secret (documents, aviz e-mail, OTA APK URLs) are moved onto the
  * dedicated key without being edited.
+ *
+ * `ttlSec` defaults to the SHORT response TTL; only a link that genuinely leaves
+ * the app passes `UPLOADS_EXTERNAL_LINK_TTL_SEC`.
  */
 export function signUploadUrl(
   url: string,
   secret: string,
   nowMs: number,
-  ttlSec: number = UPLOADS_EXTERNAL_LINK_TTL_SEC,
+  ttlSec: number = UPLOADS_RESPONSE_TTL_SEC,
 ): string {
   if (!isUploadUrl(url)) return url;
   const key = configured?.signKey ?? secret;

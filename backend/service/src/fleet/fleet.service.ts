@@ -21,7 +21,11 @@ import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { resolveUploadsRoot } from '../uploads/uploads.service';
-import { signUploadUrl, UPLOADS_URL_PREFIX } from '../uploads/uploads-signing';
+import {
+  signUploadUrl,
+  UPLOADS_EXTERNAL_LINK_TTL_SEC,
+  UPLOADS_URL_PREFIX,
+} from '../uploads/uploads-signing';
 import type {
   DeviceCheckinResponse,
   DeviceRemoteCommand,
@@ -275,9 +279,13 @@ export class FleetService implements OnApplicationBootstrap {
 
   // ─── Signed APK URL ───────────────────────────────────────────────────────────
 
+  /**
+   * The device downloads the APK on its own schedule (possibly hours later, after
+   * Doze), with no session — so the long external-link TTL, passed explicitly.
+   */
   private signApkUrl(apkKey: string): string {
     const url = `${UPLOADS_URL_PREFIX}${apkKey}`;
-    return signUploadUrl(url, this.jwtSecret, Date.now());
+    return signUploadUrl(url, this.jwtSecret, Date.now(), UPLOADS_EXTERNAL_LINK_TTL_SEC);
   }
 
   // ─── Check-in ────────────────────────────────────────────────────────────────

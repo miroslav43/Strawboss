@@ -15,7 +15,7 @@ import { DocumentsService } from './documents.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { Roles } from '../auth/roles.guard';
 import type { RequestUser } from '../auth/auth.guard';
-import { isUploadUrl, signUploadUrl } from '../uploads/uploads-signing';
+import { isUploadUrl, signUploadUrl, UPLOADS_RESPONSE_TTL_SEC } from '../uploads/uploads-signing';
 import { scopeOrgId } from '../common/org-scope';
 
 const DOCUMENT_TYPES: ReadonlySet<string> = new Set<string>(Object.values(DocumentType));
@@ -67,8 +67,14 @@ export class DocumentsController {
     // runs here (this handler writes the response directly via @Res()), so
     // /api/v1/uploads/... targets (e.g. an aviz delivery_note) must be signed
     // explicitly or the unauthenticated static route will 401 on the redirect.
+    // Short TTL: the redirect is followed immediately by the signed-in caller.
     const target = isUploadUrl(fileUrl)
-      ? signUploadUrl(fileUrl, this.config.getOrThrow<string>('SUPABASE_JWT_SECRET'), Date.now())
+      ? signUploadUrl(
+          fileUrl,
+          this.config.getOrThrow<string>('SUPABASE_JWT_SECRET'),
+          Date.now(),
+          UPLOADS_RESPONSE_TTL_SEC,
+        )
       : fileUrl;
     res.redirect(target);
   }
