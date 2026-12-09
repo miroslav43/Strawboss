@@ -29,7 +29,11 @@ export interface DepotReport {
   depotId: string;
   depotName: string;
   depotCode: string;
-  /** Cumulative bales ever delivered to this depot (all-time). */
+  /**
+   * Stock BALANCE at the end of the report window (opening + inbound - outbound).
+   * Not clamped: it can be NEGATIVE when inbound and outbound disagree — see
+   * `negativeStock`.
+   */
   totalStock: number;
   /** Bales delivered within the selected date range. */
   receivedInPeriod: number;
@@ -37,6 +41,11 @@ export interface DepotReport {
   arrivingNow: number;
   /** Number of delivered/completed trips to this depot (all-time). */
   deliveryCount: number;
+  /**
+   * True when `totalStock` is below zero (F48). Optional: sent by the backend
+   * since the remediation; absent from older responses.
+   */
+  negativeStock?: boolean;
 }
 
 /** One operator's bale production on a specific machine (baler). */

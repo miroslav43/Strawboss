@@ -273,6 +273,10 @@ export interface SeasonPreflight {
   parcelsToReset: number;
   /** True when nothing blocks the close. */
   canClose: boolean;
+  /** The blocking trips, by status (additive; absent from older responses). */
+  openTripsByStatus?: Record<string, number>;
+  /** Depots whose real balance is below zero; they carry forward as 0. Warns, never blocks. */
+  negativeStockDepots?: number;
 }
 
 /** Payload for closing a season. `reason` is mandatory, as with feature toggles. */
@@ -297,4 +301,10 @@ export interface SeasonContext {
   activeSeasonYear: number;
   availableYears: number[];
   closedYears: number[];
+  /**
+   * The season the admin may close next (`null` when none is closable yet). Use it
+   * instead of deriving `activeSeasonYear - 1`, which is wrong from the second close
+   * on. Additive; absent from older responses.
+   */
+  closableYear?: number | null;
 }

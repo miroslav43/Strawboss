@@ -28,10 +28,12 @@ export const depotReportSchema = z.object({
   depotId: uuidSchema,
   depotName: z.string(),
   depotCode: z.string(),
-  totalStock: z.number().int().nonnegative(),
+  // A balance, not a running sum — the backend reports it unclamped (F48).
+  totalStock: z.number().int(),
   receivedInPeriod: z.number().int().nonnegative(),
   arrivingNow: z.number().int().nonnegative(),
   deliveryCount: z.number().int().nonnegative(),
+  negativeStock: z.boolean().optional(),
 });
 
 export const reportTimelinePointSchema = z.object({
