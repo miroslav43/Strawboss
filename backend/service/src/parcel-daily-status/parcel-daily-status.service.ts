@@ -13,11 +13,7 @@ export class ParcelDailyStatusService {
   async listByDate(date: string, orgId: string | null) {
     // `orgId` is null ONLY for a super_admin (the controller resolves it with
     // scopeOrgId, which refuses every other caller without an organization).
-    const conditions: ReturnType<typeof sql>[] = [
-      sql`pds.status_date = ${date}::date`,
-      // Retired rows (see removeForDate) are not part of the plan any more.
-      sql`pds.deleted_at IS NULL`,
-    ];
+    const conditions: ReturnType<typeof sql>[] = [sql`pds.status_date = ${date}::date`];
     if (orgId !== null) conditions.push(sql`p.organization_id = ${orgId}::uuid`);
     const where = sql.join(conditions, sql` AND `);
 
@@ -67,9 +63,6 @@ export class ParcelDailyStatusService {
           DO UPDATE SET
             is_done = ${dto.isDone},
             notes = ${dto.notes ?? null},
-            -- A row retired by removeForDate comes back to life when the day is
-            -- planned again (the unique key still holds the tombstone).
-            deleted_at = NULL,
             updated_at = NOW()
           RETURNING
             id,
@@ -81,11 +74,7 @@ export class ParcelDailyStatusService {
             updated_at as "updatedAt"`,
     );
 
-    await this.parcelsService.applyHarvestStatusFromDailyPlan(
-      dto.parcelId,
-      dto.isDone,
-      orgId,
-    );
+    await this.parcelsService.applyHarvestStatusFromDailyPlan(dto.parcelId, dto.isDone, orgId);
 
     return result;
   }
@@ -94,11 +83,14 @@ export class ParcelDailyStatusService {
    * Remove the planning row for a parcel on a date (clears empty "stuck" parcel
    * shells).
    *
-   * Soft delete (F146): the row is retired, not erased — `deleted_at` is stamped
-   * and `is_done` is reset to false, so a "done" flag on a retired row can never
-   * be read as the latest state by the carry-forward lookup in
-   * TaskAssignmentsService. A later `upsert` for the same day revives it.
-   * Idempotent: retiring an already-retired (or absent) row is a no-op.
+   * Still a PHYSICAL delete, on purpose. F146 also floated a tombstone
+   * (`deleted_at`), but this table has a second reader outside this module —
+   * TaskAssignmentsService's carry-forward lookup (DISTINCT ON ... status_date
+   * DESC) and its parcel-day-shell query — and neither filters on a tombstone: a
+   * retired row would keep the shell on the daily plan board and, as the latest
+   * row, would override an earlier `is_done = true`. Bring the soft delete in
+   * together with `deleted_at IS NULL` in those readers (one change, one
+   * deploy), not before. Idempotent: deleting an absent row is a no-op.
    */
   async removeForDate(parcelId: string, statusDate: string, orgId: string) {
     const parcelCheck = (await this.drizzleProvider.db.execute(sql`
@@ -112,11 +104,8 @@ export class ParcelDailyStatusService {
       throw new ForbiddenException('Parcel not found in your organization');
     }
     await this.drizzleProvider.db.execute(
-      sql`UPDATE parcel_daily_status
-             SET deleted_at = NOW(), is_done = false, updated_at = NOW()
-           WHERE parcel_id = ${parcelId}::uuid
-             AND status_date = ${statusDate}::date
-             AND deleted_at IS NULL`,
+      sql`DELETE FROM parcel_daily_status
+          WHERE parcel_id = ${parcelId}::uuid AND status_date = ${statusDate}::date`,
     );
   }
 }

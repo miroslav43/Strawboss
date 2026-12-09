@@ -42,6 +42,11 @@ const DOCUMENT_COLUMNS = sql`
  * up to 1000 rows made `GET /documents` ~720 KB per response. Such a row comes
  * back with `fileUrl: null` here and is fetched by id (`GET /documents/:id`,
  * which still returns it) when someone actually opens it.
+ *
+ * DEPLOY ORDER: run the migration script `--apply` right after this backend is
+ * up. The live admin-web (TripDetail) takes a trip's CMR from this list, so until
+ * the legacy rows are moved to files its "Download CMR" button has no href for
+ * those ~90 trips.
  */
 const DOCUMENT_LIST_COLUMNS = sql`
   id,

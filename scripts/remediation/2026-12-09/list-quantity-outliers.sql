@@ -6,6 +6,13 @@
 -- whether each is a typo to correct / retire or an intended figure (e.g. an
 -- opening stock keyed in as production) that should RAISE the ceiling instead.
 --
+-- RUN THIS BEFORE `db:migrate` applies 00106, and clear what it lists first.
+-- The migration's CHECK is NOT VALID, so it does not reject the existing rows,
+-- but it does refuse ANY UPDATE of a live row over a ceiling (a sync_version
+-- bump, a sweep job...) except the one that soft-deletes it. Order: list here ->
+-- correct / retire each row (or raise the ceiling) -> migrate -> optionally
+-- `ALTER TABLE ... VALIDATE CONSTRAINT <name>` once this list is empty.
+--
 -- It changes nothing and selects no personal data: ids, counts, dates and the
 -- machine/parcel ids only (no names, phones, e-mails, PINs).
 --

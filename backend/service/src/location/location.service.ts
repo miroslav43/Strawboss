@@ -52,6 +52,23 @@ function normalizeLocationSource(source: unknown): 'task' | 'checkin' | null {
   return source === 'task' || source === 'checkin' ? source : null;
 }
 
+/**
+ * The `YYYY-MM-DD` calendar day a km-by-day bound stands for. A string that
+ * starts with a bare day (`2026-08-01`, `2026-08-01T00:00:00Z`) means THAT day;
+ * anything else `new Date()` accepted falls back to the UTC day of the parsed
+ * instant. An impossible day (`2026-02-31`) is a 400 rather than a Postgres
+ * `::date` error surfacing as a 500.
+ */
+function calendarDayOf(raw: string, parsed: Date): string {
+  const prefix = /^\d{4}-\d{2}-\d{2}/.exec(raw.trim())?.[0];
+  if (prefix === undefined) return parsed.toISOString().slice(0, 10);
+  const asDate = new Date(`${prefix}T00:00:00Z`);
+  if (Number.isNaN(asDate.getTime()) || asDate.toISOString().slice(0, 10) !== prefix) {
+    throw new BadRequestException(`Invalid calendar day "${prefix}"`);
+  }
+  return prefix;
+}
+
 @Injectable()
 export class LocationService {
   /**
@@ -1128,7 +1145,16 @@ export class LocationService {
     // Days are Bucharest days and the window is Bucharest-anchored (F144), like
     // every other window in the backend; a UTC day filed a 01:00 local fix under
     // the previous date.
-    const window = tsWindowClause(sql`recorded_at`, { dateFrom: from, dateTo: to });
+    //
+    // `from`/`to` are accepted as any string `new Date()` parses (the route never
+    // required a bare day), but the window and the zero-fill below both work in
+    // whole days. Normalise them to their calendar day FIRST: handed to
+    // tsWindowClause as-is, a full ISO instant is treated as an instant with an
+    // inclusive `<=`, which cuts the last day short while `generate_series`
+    // still lists it whole.
+    const fromDay = calendarDayOf(from, fromDate);
+    const toDay = calendarDayOf(to, toDate);
+    const window = tsWindowClause(sql`recorded_at`, { dateFrom: fromDay, dateTo: toDay });
 
     const result = (await this.drizzleProvider.db.execute(sql`
       WITH pts AS (
@@ -1174,7 +1200,7 @@ export class LocationService {
         GROUP BY day
       ),
       all_days AS (
-        SELECT generate_series(${from}::date, ${to}::date, INTERVAL '1 day')::date AS day
+        SELECT generate_series(${fromDay}::date, ${toDay}::date, INTERVAL '1 day')::date AS day
       )
       SELECT
         a.day::text                                  AS date,

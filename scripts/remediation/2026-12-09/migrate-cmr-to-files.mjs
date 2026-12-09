@@ -24,8 +24,12 @@
 // is byte-identical to the old data URL, so the old value is recoverable from the
 // file if ever needed.
 //
-// RUN IT — after the backend carrying F52 is deployed (until then the old code
-// would keep writing data URLs), from the backend container (it has `postgres`,
+// RUN IT — right AFTER the backend carrying F52 is deployed (until then the old
+// code would keep writing data URLs), and in the SAME maintenance window: from
+// the moment the new backend is up, GET /documents answers `fileUrl: null` for
+// every row this script has not moved yet, and the live admin-web's trip page
+// (TripDetail, which takes the CMR from that list) then shows a "Download CMR"
+// button with no href for those ~90 trips. Run it from the backend container (it has `postgres`,
 // DATABASE_URL and the uploads volume; this scripts/ folder is not in the image):
 //
 //   docker cp scripts/remediation/2026-12-09/migrate-cmr-to-files.mjs <container>:/tmp/

@@ -314,7 +314,11 @@ export class CmrService {
       //    path in `documents.file_url` (F52). It used to be a base64 data URL in
       //    the row, which GET /documents then shipped to the browser, ~100 KB
       //    per CMR, for up to 1000 rows at a time.
-      const stored = await this.pdfStore.savePdf(pdfBuffer, 'cmr');
+      //    The file is named after the document id (same convention as
+      //    scripts/remediation/2026-12-09/migrate-cmr-to-files.mjs), so the
+      //    stage-1 -> stage-2 update of the same row, and any regeneration,
+      //    overwrites its own file instead of orphaning a new random one.
+      const stored = await this.pdfStore.savePdf(pdfBuffer, 'cmr', docId);
       const fileUrl = stored.url;
 
       await this.documentsService.updateStatus(docId, orgId, finalStatus, fileUrl);
