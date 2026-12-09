@@ -22,7 +22,8 @@ import {
   SUPABASE_AUTH_CALL_DEADLINE_MS,
   withDeadline,
 } from '../auth/jwks-fetch';
-import { PIN_PATTERN, pinToAuthPassword } from '../auth/pin-password';
+import { PIN_PATTERN, pinToAuthPassword, validateNewPin } from '../auth/pin-password';
+import { CredentialThrottleService } from './credential-throttle.service';
 
 /** Shortest password accepted for an account that signs in with a real password. */
 const MIN_REAL_PASSWORD_LENGTH = 8;
@@ -52,6 +53,7 @@ export class ProfileService {
     private readonly drizzleProvider: DrizzleProvider,
     private readonly configService: ConfigService,
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: WinstonLogger,
+    private readonly credentialThrottle: CredentialThrottleService,
   ) {
     this.supabase = createClient(
       configService.get<string>('SUPABASE_URL')!,
@@ -253,15 +255,21 @@ export class ProfileService {
    *  - Accounts created from the admin console sign in with username + PIN. Their
    *    Supabase Auth password is `sb_<PIN>` (see `pinToAuthPassword`), so the
    *    "current password" the user types is their 4-digit PIN, and changing it
-   *    means choosing a new 4-digit PIN — stored in `users.pin` (what the admin
-   *    sees) AND as the new Auth password, kept in step.
+   *    means choosing a new PIN (1000-9999, not a trivially guessable one) —
+   *    stored in `users.pin` (what the admin sees) AND as the new Auth password,
+   *    kept in step.
    *  - Accounts with a real password (legacy / super_admin) keep the plain flow.
+   *    Their `users.pin` no longer opens anything, so it is cleared rather than
+   *    left to show the admin a credential that does not work.
    *
    * Which kind this account is cannot be read from a column (every account has a
    * `users.pin`, including ones whose Auth password was changed to something
    * else), so it is established the only reliable way: by signing in with the
    * credential the user supplied. A 4-digit `currentPassword` is tried as a PIN;
    * anything else as a real password.
+   *
+   * The check of the CURRENT credential is an oracle (9000 PINs), so it is
+   * rate-limited per user — see `CredentialThrottleService`.
    *
    * Every failure is explicit — a stable `code` plus a message the UI can show —
    * and the caller's other sessions are left alone (only the temporary
@@ -272,6 +280,10 @@ export class ProfileService {
     currentPassword: string,
     newPassword: string,
   ): Promise<void> {
+    // Before any lookup or Auth call: a user who has used up their wrong-
+    // credential allowance gets a 429 that costs nothing.
+    await this.credentialThrottle.assertAllowed(userId);
+
     const emailRows = (await this.drizzleProvider.db.execute(sql`
       SELECT email FROM users WHERE id = ${userId}::uuid AND deleted_at IS NULL LIMIT 1
     `)) as unknown as { email: string }[];
@@ -284,6 +296,7 @@ export class ProfileService {
     const currentAuthPassword =
       mode === 'pin' ? pinToAuthPassword(currentPassword) : currentPassword;
     if (!(await this.verifyAuthPassword(email, currentAuthPassword))) {
+      await this.credentialThrottle.recordFailure(userId);
       throw new BadRequestException({
         error: 'Bad Request',
         code: 'CURRENT_PASSWORD_INCORRECT',
@@ -293,6 +306,7 @@ export class ProfileService {
             : 'Parola curentă este incorectă. Dacă te autentifici cu un PIN, introdu PIN-ul curent de 4 cifre.',
       });
     }
+    await this.credentialThrottle.recordSuccess(userId);
 
     if (mode === 'password') {
       if (newPassword.length < MIN_REAL_PASSWORD_LENGTH) {
@@ -303,6 +317,22 @@ export class ProfileService {
         });
       }
       await this.setAuthPassword(userId, newPassword);
+      // This account now signs in with a real password: whatever sits in
+      // `users.pin` (a PIN the admin can see, `GET .../pin` can reveal, and
+      // `AdminUsersService.updateUser` would "restore" as `sb_<pin>`) is stale.
+      await this.writeUsersOrRevertAuth(
+        userId,
+        currentAuthPassword,
+        {
+          code: 'PASSWORD_SYNC_FAILED',
+          message: 'Parola nu a putut fi schimbată. Parola veche rămâne valabilă.',
+        },
+        () =>
+          this.drizzleProvider.db.execute(sql`
+          UPDATE users SET pin = NULL, updated_at = NOW()
+          WHERE id = ${userId}::uuid AND deleted_at IS NULL AND pin IS NOT NULL
+        `),
+      );
       this.winston.log('flow', 'Password changed', {
         context: 'ProfileService',
         userId,
@@ -311,12 +341,31 @@ export class ProfileService {
       return;
     }
 
-    // PIN account.
-    if (!PIN_PATTERN.test(newPassword)) {
+    // PIN account. Same shape as a PIN the system would issue (1000-9999), and
+    // not one an attacker tries first: the PIN stays four digits by decision, so
+    // this is what keeps it from being a 20-guess credential.
+    const verdict = validateNewPin(newPassword);
+    if (verdict === 'invalid') {
       throw new BadRequestException({
         error: 'Bad Request',
         code: 'INVALID_PIN',
-        message: 'Contul tău se autentifică cu PIN: noul PIN trebuie să aibă exact 4 cifre.',
+        message:
+          'Contul tău se autentifică cu PIN: noul PIN trebuie să aibă exact 4 cifre (1000-9999).',
+      });
+    }
+    if (newPassword === currentPassword) {
+      throw new BadRequestException({
+        error: 'Bad Request',
+        code: 'PIN_UNCHANGED',
+        message: 'Noul PIN trebuie să fie diferit de cel curent.',
+      });
+    }
+    if (verdict === 'weak') {
+      throw new BadRequestException({
+        error: 'Bad Request',
+        code: 'WEAK_PIN',
+        message:
+          'PIN-ul ales este prea ușor de ghicit (cifre identice, șir de cifre consecutive, repetiție sau PIN foarte comun). Alege altul.',
       });
     }
 
@@ -325,40 +374,66 @@ export class ProfileService {
     // (the one they just chose) and only the PIN the admin can see is stale — the
     // reverse order would leave them with a PIN that no longer opens anything.
     await this.setAuthPassword(userId, pinToAuthPassword(newPassword));
-    try {
-      await this.drizzleProvider.db.execute(sql`
+    await this.writeUsersOrRevertAuth(
+      userId,
+      currentAuthPassword,
+      {
+        code: 'PIN_SYNC_FAILED',
+        message: 'PIN-ul nu a putut fi salvat. PIN-ul vechi rămâne valabil.',
+      },
+      () =>
+        this.drizzleProvider.db.execute(sql`
         UPDATE users SET pin = ${newPassword}, updated_at = NOW()
         WHERE id = ${userId}::uuid AND deleted_at IS NULL
-      `);
+      `),
+    );
+
+    this.winston.log('flow', 'PIN changed', { context: 'ProfileService', userId, kind: 'pin' });
+  }
+
+  /**
+   * The second half of a credential change: Auth already holds the new password,
+   * `write` brings `users` in line. If it throws, put the previous password back
+   * in Auth so both stores agree again and answer with an explicit 500 (the old
+   * credential stays valid). A failed revert is the one case that leaves them out
+   * of step, so it is logged at error level with the user id.
+   */
+  private async writeUsersOrRevertAuth(
+    userId: string,
+    previousAuthPassword: string,
+    failure: { code: string; message: string },
+    write: () => Promise<unknown>,
+  ): Promise<void> {
+    try {
+      await write();
     } catch (err) {
-      // Compensate: put the old PIN back in Auth so both stores agree again.
       try {
         const { error } = await withDeadline(
-          this.supabase.auth.admin.updateUserById(userId, {
-            password: pinToAuthPassword(currentPassword),
-          }),
+          this.supabase.auth.admin.updateUserById(userId, { password: previousAuthPassword }),
           SUPABASE_AUTH_CALL_DEADLINE_MS,
           'auth.admin.updateUserById (revert)',
         );
         if (error) throw new Error(error.message);
       } catch (revertErr) {
-        this.winston.error('PIN change: users update failed AND Auth revert failed — out of sync', {
-          context: 'ProfileService',
-          userId,
-          error: revertErr instanceof Error ? revertErr.message : String(revertErr),
-        });
+        this.winston.error(
+          'Credential change: users update failed AND Auth revert failed — out of sync',
+          {
+            context: 'ProfileService',
+            userId,
+            code: failure.code,
+            error: revertErr instanceof Error ? revertErr.message : String(revertErr),
+          },
+        );
       }
       this.logger.error(
-        `PIN change rolled back for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+        `Credential change rolled back for ${userId} (${failure.code}): ${err instanceof Error ? err.message : String(err)}`,
       );
       throw new InternalServerErrorException({
         error: 'Internal Server Error',
-        code: 'PIN_SYNC_FAILED',
-        message: 'PIN-ul nu a putut fi salvat. PIN-ul vechi rămâne valabil.',
+        code: failure.code,
+        message: failure.message,
       });
     }
-
-    this.winston.log('flow', 'PIN changed', { context: 'ProfileService', userId, kind: 'pin' });
   }
 
   /**

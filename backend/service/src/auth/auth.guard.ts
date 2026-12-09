@@ -26,6 +26,8 @@ import {
   boundedJwksFetch,
   DeadlineExceededError,
   isJwksUnavailableError,
+  JWKS_CACHE_MAX_AGE_MS,
+  JWKS_FAILURE_COOLDOWN_MS,
   JWKS_FETCH_TIMEOUT_MS,
   JWKS_STALE_MAX_AGE_MS,
   JWKS_VERIFY_DEADLINE_MS,
@@ -148,6 +150,16 @@ export class AuthGuard implements CanActivate {
 
   /** Last time a "serving from last-known keys" warning was logged (throttle). */
   private lastStaleKeysWarnAt = 0;
+
+  /**
+   * When the JWKS endpoint last failed to deliver keys (0 = it has not, or has
+   * since delivered). For `JWKS_FAILURE_COOLDOWN_MS` after that, a token the
+   * last-known keys can verify is verified with them straight away instead of
+   * every request starting another download that waits out its own timeout.
+   * Per replica and in memory by design: it only skips a retry, never decides a
+   * verdict.
+   */
+  private lastJwksFailureAt = 0;
 
   /** TTL (ms) for the per-instance user-context cache below. */
   private static readonly USER_CTX_TTL_MS = 60_000;
@@ -299,15 +311,30 @@ export class AuthGuard implements CanActivate {
    * user exists and is no older than `USER_CTX_STALE_IF_ERROR_MS`, it is served
    * instead (stale-if-error): the account was valid minutes ago and the outage
    * is ours, so phones in the field keep working through it.
+   *
+   * `fromCache` says whether the answer came from the cache (a fresh entry, or a
+   * stale one served because the lookup failed) rather than from a query this
+   * call just completed — `canActivate` needs it to tell "the cache is behind"
+   * from "the token is behind". `bypassCache` forces the query: it neither reads
+   * a fresh entry nor falls back to a stale one when the query fails (a 503 is
+   * the honest answer when the cached value is exactly what is in doubt).
    */
-  private async getUserContext(userId: string): Promise<UserContext | null> {
+  private async getUserContext(
+    userId: string,
+    opts: { bypassCache?: boolean } = {},
+  ): Promise<{ ctx: UserContext | null; fromCache: boolean }> {
     const now = Date.now();
     // Synchronous and non-blocking: returns the last known value and refreshes
     // in the background, so Redis latency never lands on the request path.
     const gen = this.featuresService.cacheGeneration();
     const cached = this.userCtxCache.get(userId);
-    if (cached && cached.gen === gen && now - cached.at < AuthGuard.USER_CTX_TTL_MS) {
-      return cached.ctx;
+    if (
+      !opts.bypassCache &&
+      cached &&
+      cached.gen === gen &&
+      now - cached.at < AuthGuard.USER_CTX_TTL_MS
+    ) {
+      return { ctx: cached.ctx, fromCache: true };
     }
 
     let lookup = this.userCtxInflight.get(userId);
@@ -328,8 +355,12 @@ export class AuthGuard implements CanActivate {
     } catch (err) {
       // Database, pool or deadline: says nothing about the token or the account.
       this.logger.warn(`User-context lookup failed (${describeError(err)})`);
-      if (cached?.ctx && now - cached.at < AuthGuard.USER_CTX_STALE_IF_ERROR_MS) {
-        return cached.ctx;
+      if (
+        !opts.bypassCache &&
+        cached?.ctx &&
+        now - cached.at < AuthGuard.USER_CTX_STALE_IF_ERROR_MS
+      ) {
+        return { ctx: cached.ctx, fromCache: true };
       }
       throw authUnavailable();
     }
@@ -343,7 +374,7 @@ export class AuthGuard implements CanActivate {
     }
     this.userCtxCache.set(userId, { at: now, gen, ctx });
 
-    return ctx;
+    return { ctx, fromCache: false };
   }
 
   /**
@@ -429,6 +460,7 @@ export class AuthGuard implements CanActivate {
             new URL(`${supabaseUrl}/auth/v1/.well-known/jwks.json`),
             {
               timeoutDuration: JWKS_FETCH_TIMEOUT_MS,
+              cacheMaxAge: JWKS_CACHE_MAX_AGE_MS,
               [jose.customFetch]: boundedJwksFetch(JWKS_FETCH_TIMEOUT_MS),
               [jose.jwksCache]: this.jwksCache as jose.JWKSCacheInput,
             },
@@ -436,15 +468,30 @@ export class AuthGuard implements CanActivate {
         }
         const jwks = this.jwks;
         try {
-          ({ payload } = await withDeadline(
-            jose.jwtVerify(token, jwks, verifyOptions),
-            JWKS_VERIFY_DEADLINE_MS,
-            'JWKS jwtVerify',
-          ));
+          // Negative cooldown: the endpoint failed a moment ago, so do not start
+          // (or join) another download for a token the keys we already hold can
+          // verify. A token they cannot verify (null: no such key, nothing held)
+          // still takes the normal path below — that is the only way it can ever
+          // be answered, and a recovered endpoint is noticed on the next try.
+          const inCooldown = Date.now() - this.lastJwksFailureAt < JWKS_FAILURE_COOLDOWN_MS;
+          const fromKnownKeys = inCooldown
+            ? await this.verifyWithLastKnownKeys(token, verifyOptions)
+            : null;
+          if (fromKnownKeys) {
+            payload = fromKnownKeys;
+          } else {
+            ({ payload } = await withDeadline(
+              jose.jwtVerify(token, jwks, verifyOptions),
+              JWKS_VERIFY_DEADLINE_MS,
+              'JWKS jwtVerify',
+            ));
+            this.lastJwksFailureAt = 0;
+          }
         } catch (err) {
           // Anything that is about the token (expired, bad signature, unknown
           // key) is the caller's problem and stays a 401 via the catch below.
           if (!isJwksUnavailableError(err)) throw err;
+          this.lastJwksFailureAt = Date.now();
 
           // The signing keys could not be obtained. That says nothing about the
           // token, so it must not be a 401: a 401 makes every client force a
@@ -509,7 +556,17 @@ export class AuthGuard implements CanActivate {
       //   - org membership is read from the row, never from a claim.
       // `getUserContext` answers from a 60 s per-replica cache, so this costs
       // one query per user per minute, not one per request.
-      const ctx = await this.getUserContext(sub);
+      const first = await this.getUserContext(sub);
+      let ctx = first.ctx;
+      // A mismatch against a CACHED context is not yet a verdict: the cache can
+      // be up to a minute behind a role change that the token (issued after it)
+      // already reflects, and answering 401 ROLE_CHANGED then makes the client
+      // refresh, retry, get the same 401 and — on a phone — give up and sign the
+      // user out. Ask the database once; only a fresh row that still disagrees
+      // is a real ROLE_CHANGED.
+      if (ctx && first.fromCache && ctx.role !== role) {
+        ctx = (await this.getUserContext(sub, { bypassCache: true })).ctx;
+      }
       if (!ctx) {
         // i18n (Task 6.4): thrown BEFORE `request.user` is assigned below,
         // so AllExceptionsFilter has no `RequestUser.locale` to read for

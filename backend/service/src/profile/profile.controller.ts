@@ -77,9 +77,11 @@ export class ProfileController {
    * POST /api/v1/profile/change-password
    * Change the current user's password — or, for an account that signs in with
    * username + PIN, its PIN (`currentPassword` = current PIN, `newPassword` =
-   * new 4-digit PIN). See ProfileService.changePassword for the per-kind rules
-   * and the stable error codes (`CURRENT_PASSWORD_INCORRECT`, `INVALID_PIN`,
-   * `PASSWORD_TOO_SHORT`, ...).
+   * new PIN, 1000-9999 and not trivially guessable). See
+   * ProfileService.changePassword for the per-kind rules and the stable error
+   * codes (`CURRENT_PASSWORD_INCORRECT`, `INVALID_PIN`, `WEAK_PIN`,
+   * `PIN_UNCHANGED`, `PASSWORD_TOO_SHORT`, `TOO_MANY_ATTEMPTS` (429, per-user
+   * lockout after repeated wrong current credentials), ...).
    */
   @Post('change-password')
   async changePassword(

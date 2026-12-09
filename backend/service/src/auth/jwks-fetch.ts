@@ -33,6 +33,24 @@ export const JWKS_FETCH_TIMEOUT_MS = 5_000;
 export const JWKS_VERIFY_DEADLINE_MS = 8_000;
 
 /**
+ * How long a downloaded key set counts as fresh before jose downloads it again
+ * (jose's default is 10 min). Signing keys rotate on the scale of weeks and an
+ * unknown `kid` forces a reload regardless (jose rate-limits that itself), so a
+ * longer window only cuts how often a healthy request can find itself waiting on
+ * a download — and how often a flaky endpoint gets the chance to hurt.
+ */
+export const JWKS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * After a JWKS download fails (or hangs) this long is spent NOT trying again for
+ * requests the last-known keys can already answer. Without it, once the cached
+ * key set is older than its max age and the endpoint is down, every request
+ * starts a download of its own and waits up to `JWKS_FETCH_TIMEOUT_MS` before
+ * falling back to those keys — for as long as the outage lasts.
+ */
+export const JWKS_FAILURE_COOLDOWN_MS = 30_000;
+
+/**
  * How long a key set that was good once may keep verifying tokens while the
  * JWKS endpoint is failing (stale-if-error). Signing keys rotate on the scale
  * of weeks; a day bounds how long a key that has since been REVOKED could still
@@ -57,6 +75,17 @@ export const USER_CTX_DEADLINE_MS = 5_000;
  * indefinitely.
  */
 export const SUPABASE_AUTH_CALL_DEADLINE_MS = 10_000;
+
+/**
+ * The same call when it is made INSIDE a database transaction (admin-users:
+ * the Auth update/delete is the last statement before commit). The transaction
+ * holds one of the replica's 4 pool connections, a row lock and an advisory lock
+ * for as long as the call runs, and the per-request auth lookup (deadline
+ * `USER_CTX_DEADLINE_MS`) queues behind that pool — so a slow Auth must not be
+ * allowed to hold it for the full `SUPABASE_AUTH_CALL_DEADLINE_MS`. A normal
+ * admin call answers in well under a second.
+ */
+export const SUPABASE_AUTH_TX_CALL_DEADLINE_MS = 5_000;
 
 /** Statuses whose Response may not carry a body (the constructor throws). */
 const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 103, 204, 205, 304]);

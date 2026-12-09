@@ -22,6 +22,7 @@ import { FeaturesService } from '../features/features.service';
 import {
   DeadlineExceededError,
   SUPABASE_AUTH_CALL_DEADLINE_MS,
+  SUPABASE_AUTH_TX_CALL_DEADLINE_MS,
   withDeadline,
 } from '../auth/jwks-fetch';
 import { PIN_PATTERN, pinToAuthPassword } from '../auth/pin-password';
@@ -33,6 +34,18 @@ type SqlExecutor = Pick<PostgresJsDatabase, 'execute'>;
 interface AuthUserPatch {
   password?: string;
   app_metadata?: { role: string };
+}
+
+/**
+ * What `updateUser` has done to Supabase Auth so far, so a failed commit can undo it.
+ * `patch` is what was (or, after a timeout, may have been) applied; `revert` is the
+ * previous value of each field in it that is known — a field missing from `revert`
+ * cannot be restored.
+ */
+interface AuthState {
+  applied: boolean;
+  patch: AuthUserPatch;
+  revert: AuthUserPatch;
 }
 
 /** SQLSTATE of a failed statement, whether postgres.js or drizzle's wrapper threw it. */
@@ -150,10 +163,17 @@ export class AdminUsersService {
    * A timeout is ambiguous — the call may still land afterwards — so callers
    * treat it as a failure of that step and compensate as they would for an
    * error; the 503 tells the operator to retry rather than that nothing happened.
+   *
+   * `deadlineMs` is `SUPABASE_AUTH_TX_CALL_DEADLINE_MS` for a call made inside a
+   * transaction (it holds a pool connection and locks while it waits).
    */
-  private async authCall<T>(label: string, work: () => Promise<T>): Promise<T> {
+  private async authCall<T>(
+    label: string,
+    work: () => Promise<T>,
+    deadlineMs: number = SUPABASE_AUTH_CALL_DEADLINE_MS,
+  ): Promise<T> {
     try {
-      return await withDeadline(work(), SUPABASE_AUTH_CALL_DEADLINE_MS, label);
+      return await withDeadline(work(), deadlineMs, label);
     } catch (err) {
       if (err instanceof DeadlineExceededError) {
         this.winston.warn(`Supabase Auth call timed out: ${label}`, {
@@ -169,10 +189,15 @@ export class AdminUsersService {
     }
   }
 
-  /** `auth.admin.updateUserById`, with a failure surfaced as an explicit 5xx. */
+  /**
+   * `auth.admin.updateUserById`, with a failure surfaced as an explicit 5xx.
+   * Only called from inside `updateUser`'s transaction, hence the shorter deadline.
+   */
   private async updateAuthUser(id: string, patch: AuthUserPatch): Promise<void> {
-    const { error } = await this.authCall('auth.admin.updateUserById', () =>
-      this.supabaseAdmin.auth.admin.updateUserById(id, patch),
+    const { error } = await this.authCall(
+      'auth.admin.updateUserById',
+      () => this.supabaseAdmin.auth.admin.updateUserById(id, patch),
+      SUPABASE_AUTH_TX_CALL_DEADLINE_MS,
     );
     if (error) {
       this.winston.error('Supabase Auth user update failed', {
@@ -194,19 +219,37 @@ export class AdminUsersService {
    * Never throws: the caller is already propagating the original failure, and a
    * second one would hide it. A failure here is the one case that leaves Auth
    * and `users` out of step, so it is logged at error level with the user id.
+   *
+   * Equally an out-of-step case: a field that WAS applied but whose previous
+   * value is not known (a PIN change on an account whose `users.pin` is empty or
+   * not a PIN — nothing to rebuild `sb_<old pin>` from). There is nothing to
+   * put back, so it is logged as loudly instead of silently returning.
    */
-  private async revertAuthUser(id: string, patch: AuthUserPatch): Promise<void> {
-    if (!patch.password && !patch.app_metadata) return;
+  private async revertAuthUser(
+    id: string,
+    applied: AuthUserPatch,
+    revert: AuthUserPatch,
+  ): Promise<void> {
+    const unrecoverable = (Object.keys(applied) as (keyof AuthUserPatch)[]).filter(
+      (field) => revert[field] === undefined,
+    );
+    if (unrecoverable.length) {
+      this.winston.error(
+        'Supabase Auth was updated, the DB change was rolled back, and the previous Auth value is unknown — Auth and users are out of sync',
+        { context: 'AdminUsersService', userId: id, fields: unrecoverable },
+      );
+    }
+    if (!revert.password && !revert.app_metadata) return;
     try {
       const { error } = await this.authCall('auth.admin.updateUserById (revert)', () =>
-        this.supabaseAdmin.auth.admin.updateUserById(id, patch),
+        this.supabaseAdmin.auth.admin.updateUserById(id, revert),
       );
       if (error) throw new Error(error.message);
     } catch (err) {
       this.winston.error('Supabase Auth revert FAILED — Auth and users are out of sync', {
         context: 'AdminUsersService',
         userId: id,
-        fields: Object.keys(patch),
+        fields: Object.keys(revert),
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -389,13 +432,13 @@ export class AdminUsersService {
     // moved; if Auth accepts and the commit then fails, the catch below puts
     // Auth back. The window in which Auth and `users` can disagree is thereby
     // one commit, not "whenever the second call happens to fail".
-    const authState: { applied: boolean; revert: AuthUserPatch } = { applied: false, revert: {} };
+    const authState: AuthState = { applied: false, patch: {}, revert: {} };
     try {
       await this.drizzleProvider.db.transaction(async (tx) => {
         await this.updateUserInTx(tx, id, orgId, dto, actorId, authState);
       });
     } catch (err) {
-      if (authState.applied) await this.revertAuthUser(id, authState.revert);
+      if (authState.applied) await this.revertAuthUser(id, authState.patch, authState.revert);
       throw err;
     }
 
@@ -418,7 +461,7 @@ export class AdminUsersService {
     orgId: string,
     dto: UpdateUserDto,
     actorId: string,
-    authState: { applied: boolean; revert: AuthUserPatch },
+    authState: AuthState,
   ): Promise<void> {
     // Anything that can take an admin away from the organization (a role
     // change, a deactivation) is serialised per organization BEFORE the row is
@@ -636,10 +679,21 @@ export class AdminUsersService {
       }
     }
     if (patch.app_metadata || patch.password) {
-      await this.updateAuthUser(id, patch);
+      authState.patch = patch;
+      authState.revert = revert;
+      try {
+        await this.updateAuthUser(id, patch);
+      } catch (err) {
+        // A timeout (the only 503 `updateAuthUser` raises) is ambiguous: Auth may
+        // still apply the patch after we stopped waiting, with the DB change
+        // rolled back by this throw. Count it as applied, so the catch in
+        // `updateUser` puts Auth back — setting the old values again is
+        // idempotent if the call never landed.
+        if (err instanceof ServiceUnavailableException) authState.applied = true;
+        throw err;
+      }
       // From here on the DB must commit or Auth must be put back.
       authState.applied = true;
-      authState.revert = revert;
     }
   }
 
@@ -700,8 +754,10 @@ export class AdminUsersService {
         WHERE id = ${id}::uuid AND deleted_at IS NULL AND organization_id = ${orgId}::uuid
       `);
 
-      const { error } = await this.authCall('auth.admin.deleteUser', () =>
-        this.supabaseAdmin.auth.admin.deleteUser(id),
+      const { error } = await this.authCall(
+        'auth.admin.deleteUser',
+        () => this.supabaseAdmin.auth.admin.deleteUser(id),
+        SUPABASE_AUTH_TX_CALL_DEADLINE_MS,
       );
       if (error && !isAuthUserNotFound(error)) {
         this.winston.error('Supabase Auth user delete failed', {
