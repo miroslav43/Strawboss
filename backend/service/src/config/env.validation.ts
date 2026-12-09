@@ -17,6 +17,24 @@ export const envSchema = z.object({
   // Yandex static maps (no key, Latin labels). The old openstreetmap.de host was
   // discontinued and no longer resolves, so route-map images shipped broken.
   STATICMAP_BASE_URL: z.string().default('https://static-maps.yandex.ru/1.x'),
+  // Platform hardening (B2) — documentation only, intentionally NOT validated here
+  // (every one is optional and read straight from process.env / ConfigService):
+  //   UPLOADS_SIGNING_KEY               dedicated HMAC key for /api/v1/uploads signed URLs
+  //                                     (>= 32 random chars). Unset = fall back to
+  //                                     SUPABASE_JWT_SECRET, with a boot warning.
+  //   UPLOADS_ACCEPT_LEGACY_SIGNATURES  'false' stops verifying links signed with the JWT
+  //                                     secret (set it ~8 days after UPLOADS_SIGNING_KEY).
+  //   DB_STATEMENT_TIMEOUT_MS           when set, sends statement_timeout (+ lock_timeout
+  //                                     DB_LOCK_TIMEOUT_MS=10000, idle_in_transaction
+  //                                     DB_IDLE_IN_TX_TIMEOUT_MS=60000) as connection
+  //                                     startup parameters. Unset = nothing sent. Verify the
+  //                                     Supabase pooler accepts them before enabling.
+  //   HTTP_REQUEST_TIMEOUT_MS (55000)   Node server.requestTimeout; 0 disables.
+  //   HTTP_KEEPALIVE_TIMEOUT_MS (72000) idle keep-alive socket timeout.
+  //   RATE_LIMIT_DISABLED ('true')      turns the Redis throttle (common/rate-limit) off.
+  //   HEALTH_AUTH_PROBE ('on')          'off' disables the loopback auth probe of /health/live.
+  //   HEALTH_AUTH_PROBE_TIMEOUT_MS (3000), HEALTH_EVENT_LOOP_LAG_MS (5000)
+  //                                     thresholds of GET /api/v1/health/live.
   // Meteo module — documentation only, intentionally NOT validated here. Both
   // vars live in docker-stack.yml and must NOT be set in .env (dev and prod share
   // .env and the prod DB): METEO_JOBS_ENABLED ('true' enables the meteo BullMQ

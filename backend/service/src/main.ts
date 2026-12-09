@@ -3,19 +3,49 @@ import { ConfigService } from '@nestjs/config';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import fastifyMultipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
-import type { FastifyReply, FastifyRequest } from 'fastify';
 import { promises as fsp } from 'node:fs';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
+import type { Logger } from 'winston';
+import { WINSTON_MODULE_NEST_PROVIDER, WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { AppModule } from './app.module';
+import { registerHttpLogging } from './common/http/http-logging';
+import { RedisRateLimiter } from './common/rate-limit/redis-rate-limiter';
+import { registerRateLimitHooks } from './common/rate-limit/rate-limit.hook';
 import { resolveUploadsRoot } from './uploads/uploads.service';
-import { verifyUploadSignature } from './uploads/uploads-signing';
+import { registerUploadsGate } from './uploads/uploads-gate';
+import { configureUploadsSigning, loadUploadsSigningConfig } from './uploads/uploads-signing';
+
+/** An integer env var, or `fallback` when unset/invalid/below `min`. `0` is allowed when `min` is 0. */
+function intEnv(name: string, fallback: number, min: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= min ? n : fallback;
+}
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), {
-    bufferLogs: true,
-  });
+  const app = await NestFactory.create<NestFastifyApplication>(
+    AppModule,
+    new FastifyAdapter({
+      // Exactly one proxy in front (nginx). With 1 trusted hop `request.ip` is the
+      // address nginx saw instead of nginx's own overlay address (10.0.1.x) — the
+      // logs, the rate limiter and the audit trail all key on it. nginx APPENDS to
+      // X-Forwarded-For, so a client-forged prefix never reaches the position read.
+      trustProxy: 1,
+      // Node's server.requestTimeout: the longest the server will wait to RECEIVE a
+      // whole request (it is not a handler deadline). Set just under nginx's 60 s
+      // proxy_read_timeout so a stalled client connection is dropped by us rather
+      // than idling until nginx gives up; nginx buffers request bodies, so even a
+      // 250 MB APK reaches the backend at LAN speed. 0 disables; env overrides.
+      requestTimeout: intEnv('HTTP_REQUEST_TIMEOUT_MS', 55_000, 0),
+      // Idle keep-alive sockets (loopback healthchecks, direct admin->backend calls).
+      // Fastify's own default, made explicit; stays above any upstream keep-alive.
+      keepAliveTimeout: intEnv('HTTP_KEEPALIVE_TIMEOUT_MS', 72_000, 1_000),
+    }),
+    { bufferLogs: true },
+  );
   app.useLogger(app.get(WINSTON_MODULE_NEST_PROVIDER));
   app.setGlobalPrefix('api/v1');
+  const winston = app.get<Logger>(WINSTON_MODULE_PROVIDER);
 
   // The NestJS Fastify adapter exposes the underlying instance with
   // `FastifyTypeProvider` (no default). @fastify/multipart and @fastify/static
@@ -32,6 +62,21 @@ async function bootstrap() {
     limits: { fileSize: 3 * 1024 * 1024, files: 1 },
   });
 
+  // Hook order is load-bearing and they must all be added BEFORE the static
+  // plugin below is registered (it inherits the hooks present at that moment):
+  //   1. request id + http log (onResponse/onRequestAbort) — sees EVERYTHING that
+  //      follows, including throttled and signature-rejected requests;
+  //   2. rate limits — before routing and before AuthGuard;
+  //   3. the uploads signature gate.
+  registerHttpLogging(fastify, winston);
+  if (process.env.RATE_LIMIT_DISABLED === 'true') {
+    // Emergency lever (one env flip + redeploy) if a budget ever throttles legitimate
+    // traffic; the limiter is otherwise always on and fails open on its own.
+    winston.warn('Rate limiting is DISABLED by RATE_LIMIT_DISABLED=true', { context: 'RateLimit' });
+  } else {
+    registerRateLimitHooks(fastify, app.get(RedisRateLimiter), winston);
+  }
+
   // Serve uploaded receipts over HTTP. Mounted under `/uploads/` on the
   // underlying Fastify instance, which becomes `/api/v1/uploads/...` because
   // NestJS applies the global prefix for controller routes but @fastify/static
@@ -41,32 +86,16 @@ async function bootstrap() {
   await fsp.mkdir(uploadsRoot, { recursive: true });
 
   // The static route below lives OUTSIDE NestJS routing, so the AuthGuard never
-  // runs for it. Gate it with a short-lived HMAC signature instead: every upload
-  // URL is signed at response egress (UploadUrlSigningInterceptor) and verified
-  // here on each GET. Unsigned / expired / tampered requests get 401 — closing
-  // the previously world-readable signatures/receipts/avatars hole.
-  const uploadsSecret = configService.getOrThrow<string>('SUPABASE_JWT_SECRET');
-  fastify.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
-    // Only the static file-serving GET/HEAD requests are signature-gated. The
-    // POST upload endpoints (/uploads/receipt, /uploads/signature) are Nest
-    // controller routes guarded by the AuthGuard — let them through untouched.
-    if (req.method !== 'GET' && req.method !== 'HEAD') return;
-    const rawUrl: string = req.url ?? '';
-    if (!rawUrl.startsWith('/api/v1/uploads/')) return;
-    const qIndex = rawUrl.indexOf('?');
-    const pathname = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
-    const query = new URLSearchParams(qIndex === -1 ? '' : rawUrl.slice(qIndex + 1));
-    const ok = verifyUploadSignature(
-      pathname,
-      query.get('exp'),
-      query.get('sig'),
-      uploadsSecret,
-      Date.now(),
-    );
-    if (!ok) {
-      return reply.code(401).send({ statusCode: 401, message: 'Invalid or expired upload URL' });
-    }
-  });
+  // runs for it. Gate it with an HMAC signature instead: every upload URL is
+  // signed at response egress (UploadUrlSigningInterceptor) and verified here on
+  // each GET/HEAD, on the DECODED path (see uploads-gate.ts) so an encoded prefix
+  // cannot slip past. Unsigned / expired / tampered requests get 401.
+  const uploadsSigning = loadUploadsSigningConfig(
+    (key) => configService.get<string>(key),
+    (message) => winston.warn(message, { context: 'UploadsSigning' }),
+  );
+  configureUploadsSigning(uploadsSigning);
+  registerUploadsGate(fastify, uploadsSigning.verifyKeys);
 
   await fastify.register(fastifyStatic, {
     root: uploadsRoot,

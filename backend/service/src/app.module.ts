@@ -2,10 +2,10 @@ import { Module } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { AppLoggerModule } from './logger/logger.module';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
-import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { UploadUrlSigningInterceptor } from './common/interceptors/upload-url-signing.interceptor';
 import { ConfigModule } from './config/config.module';
 import { RedisModule } from './redis/redis.module';
+import { RateLimitModule } from './common/rate-limit/rate-limit.module';
 import { DatabaseModule } from './database/database.module';
 import { AuthModule } from './auth/auth.module';
 import { FeaturesModule } from './features/features.module';
@@ -67,6 +67,8 @@ const devModules =
     HealthModule,
     ConfigModule,
     RedisModule,
+    // Needs REDIS_CONNECTION; main.ts wires its Fastify hooks (see common/rate-limit).
+    RateLimitModule,
     DatabaseModule,
     // Before AuthModule: AuthGuard injects FeaturesService to resolve an org's
     // flags inside the users/organizations join it already runs per request.
@@ -123,7 +125,8 @@ const devModules =
      * keeping all three in one list is what makes the sequence deterministic.
      */
     { provide: APP_GUARD, useClass: FeaturesGuard },
-    { provide: APP_INTERCEPTOR, useClass: LoggingInterceptor },
+    // One http log line per request is written by Fastify hooks (common/http/http-logging.ts)
+    // — a Nest interceptor never sees guard rejections, hung or aborted requests.
     { provide: APP_INTERCEPTOR, useClass: UploadUrlSigningInterceptor },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],

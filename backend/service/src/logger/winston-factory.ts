@@ -1,3 +1,4 @@
+import { hostname } from 'os';
 import { join } from 'path';
 import * as winston from 'winston';
 import DailyRotateFile from 'winston-daily-rotate-file';
@@ -129,6 +130,11 @@ export function createApplicationWinstonOptions(): winston.LoggerOptions {
     levels: STRAWBOSS_LEVELS,
     // Must be `debug` so flow/http/debug reach category transports (Winston filters by numeric level first).
     level: 'debug',
+    // Two replicas write into the SAME logs/ volume. Without a per-process field
+    // a line cannot be attributed to a replica, which is exactly what the
+    // 2026-12-07 incident needed (one replica wedged, the other fine). Inside a
+    // Swarm task the container hostname is the task's container id.
+    defaultMeta: { replica: process.env.HOSTNAME?.trim() || hostname() },
     transports,
   };
 }
