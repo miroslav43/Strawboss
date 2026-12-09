@@ -10,7 +10,7 @@ import { MESSAGING_SERVICE, type IMessagingService } from './messaging.tokens';
 import { messageTemplates, fmtCoordsUrl, fmtDirectionsUrl } from './message-templates';
 import { buildRoute, staticMapUrl, type LatLon } from './route-map';
 import { AvizNotificationService } from './aviz-notification.service';
-import { normalizeRoPhone } from './phone';
+import { normalizeRoPhone } from '@strawboss/validation';
 import { MessageKind, DEFAULT_LOCALE, isLocale, type Locale } from '@strawboss/types';
 import { QUEUE_MESSAGE_SEND } from '../jobs/queues';
 

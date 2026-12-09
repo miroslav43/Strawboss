@@ -57,7 +57,8 @@ import { FeaturesService } from '../features/features.service';
 import { QUEUE_OTA_DEPLOY } from '../jobs/queues';
 import { REDIS_CONNECTION } from '../config/redis.config';
 import { postResendEmail } from '../messaging/resend-client';
-import { INVALID_PHONE_ERROR, normalizeRoPhone } from '../messaging/phone';
+import { normalizeRoPhone } from '@strawboss/validation';
+import { INVALID_PHONE_ERROR } from '../messaging/messaging.tokens';
 import { loadRetryAttachments, RETRY_ATTACHMENT_MISSING } from '../messaging/email-attachments';
 
 /** Max APK size: 250 MB */

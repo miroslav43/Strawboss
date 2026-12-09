@@ -21,9 +21,8 @@ import { z } from 'zod';
  *     digits.
  *   - anything else -> null (the caller decides what an invalid number means).
  *
- * KEEP IN LOCK-STEP with backend/service/src/messaging/phone.ts (same algorithm; the
- * backend cannot import from here yet because the package index does not export it — see
- * the cross-package note in the B3 report).
+ * Single source of truth: exported from the package index and imported by the backend
+ * (outbound SMS path, message retry) — there is no second copy to keep in step.
  */
 export function normalizeRoPhone(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;

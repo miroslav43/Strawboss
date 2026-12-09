@@ -4,6 +4,11 @@ export { isoDateSchema } from './helpers/iso-date.js';
 export { geoPointSchema } from './helpers/geo.js';
 export { timestampsSchema, softDeleteSchema } from './helpers/common.js';
 export { SIGNATURE_URL_PATTERN, signatureUrlSchema } from './helpers/signature-url.js';
+export {
+  normalizeRoPhone,
+  normalizePhoneForStorage,
+  phoneFieldSchema,
+} from './helpers/phone-normalize.js';
 
 // Entity schemas
 export { createFarmSchema, updateFarmSchema } from './schemas/farm.schema.js';

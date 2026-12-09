@@ -12,7 +12,8 @@ import type {
   SendSmsParams,
 } from './messaging.tokens';
 import { postResendEmail } from './resend-client';
-import { INVALID_PHONE_ERROR, normalizeRoPhone } from './phone';
+import { normalizeRoPhone } from '@strawboss/validation';
+import { INVALID_PHONE_ERROR } from './messaging.tokens';
 import { isFeatureEnabled, type FeatureKey } from '@strawboss/types';
 import { FeaturesService } from '../features/features.service';
 

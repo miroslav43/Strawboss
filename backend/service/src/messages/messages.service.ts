@@ -5,7 +5,8 @@ import type { Logger } from 'winston';
 import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { postResendEmail } from '../messaging/resend-client';
-import { INVALID_PHONE_ERROR, normalizeRoPhone } from '../messaging/phone';
+import { normalizeRoPhone } from '@strawboss/validation';
+import { INVALID_PHONE_ERROR } from '../messaging/messaging.tokens';
 import {
   loadRetryAttachments,
   RETRY_ATTACHMENT_MISSING,

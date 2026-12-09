@@ -12,7 +12,7 @@ import {
   type EmailAttachment,
 } from './messaging.tokens';
 import { messageTemplates } from './message-templates';
-import { normalizeRoPhone } from './phone';
+import { normalizeRoPhone } from '@strawboss/validation';
 import { MessageKind, DEFAULT_LOCALE, isLocale, type Locale } from '@strawboss/types';
 import {
   signUploadUrl,

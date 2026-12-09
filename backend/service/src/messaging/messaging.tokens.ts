@@ -3,6 +3,13 @@ import type { MessageKind } from '@strawboss/types';
 /** DI token for the (unwired) outbound messaging service. */
 export const MESSAGING_SERVICE = Symbol('MESSAGING_SERVICE');
 
+/**
+ * Error text stored on an outbox row whose recipient number cannot be normalized
+ * (`normalizeRoPhone` from @strawboss/validation returned null). Shown verbatim in the
+ * /messages monitor.
+ */
+export const INVALID_PHONE_ERROR = 'Număr de telefon invalid';
+
 /** A file attached to an outbound email (Resend format: base64 content). */
 export interface EmailAttachment {
   filename: string;
