@@ -7,6 +7,12 @@ import { sql } from 'drizzle-orm';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import { QUEUE_SYNC_CLEANUP } from '../jobs/queues';
 
+/** Affected-row count of a raw db.execute() statement — same helper as gps-retention. */
+function affectedRows(result: unknown): number {
+  const r = result as { count?: number; rowCount?: number };
+  return r.count ?? r.rowCount ?? 0;
+}
+
 @Processor(QUEUE_SYNC_CLEANUP)
 export class SyncCleanupProcessor extends WorkerHost {
   constructor(
@@ -28,7 +34,10 @@ export class SyncCleanupProcessor extends WorkerHost {
 
     this.winston.info('Sync cleanup completed', {
       context: 'SyncCleanupProcessor',
-      deletedRows: (result as unknown as { rowCount?: number }).rowCount ?? 0,
+      // postgres.js (drizzle-orm/postgres-js) reports affected rows as `count`;
+      // `rowCount` is the node-postgres name and is always undefined here, which made
+      // this line log 0 on every run regardless of what the DELETE removed (F72).
+      deletedRows: affectedRows(result),
     });
   }
 }

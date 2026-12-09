@@ -30,19 +30,35 @@ export class AlertsController {
     return this.alertsService.create(user.organizationId, dto);
   }
 
+  // F111: both reads are limited to the roles that actually have an alerts screen
+  // (admin web: admin + dispatcher). They were open to every authenticated role — a
+  // driver or loader could pull the whole org's alert feed, and the unbounded
+  // `unacknowledged` list (538 rows / 165 days old and growing) was fetched by the
+  // TopBar on every dashboard load.
   @Get()
+  @Roles('admin' as UserRole, 'dispatcher' as UserRole)
   list(
     @CurrentUser() user: RequestUser,
     @Query('category') category?: string,
     @Query('severity') severity?: string,
     @Query('isAcknowledged') isAcknowledged?: string,
+    @Query('limit') limit?: string,
   ) {
-    return this.alertsService.list(user.organizationId, { category, severity, isAcknowledged });
+    return this.alertsService.list(user.organizationId, {
+      category,
+      severity,
+      isAcknowledged,
+      limit: limit === undefined ? undefined : Number(limit),
+    });
   }
 
   @Get('unacknowledged')
-  listUnacknowledged(@CurrentUser() user: RequestUser) {
-    return this.alertsService.listUnacknowledged(user.organizationId);
+  @Roles('admin' as UserRole, 'dispatcher' as UserRole)
+  listUnacknowledged(@CurrentUser() user: RequestUser, @Query('limit') limit?: string) {
+    return this.alertsService.listUnacknowledged(
+      user.organizationId,
+      limit === undefined ? undefined : Number(limit),
+    );
   }
 
   @Patch(':id/acknowledge')

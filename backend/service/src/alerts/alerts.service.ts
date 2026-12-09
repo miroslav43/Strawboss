@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { DrizzleProvider } from '../database/drizzle.provider';
+import { clampInt } from '../common/clamp';
 import type { AlertDraft } from '@strawboss/domain';
 import { isFeatureEnabled } from '@strawboss/types';
 import { FeaturesService } from '../features/features.service';
@@ -26,6 +27,10 @@ const ALERT_COLS = sql`
   updated_at           AS "updatedAt"
 `;
 
+/** Default / ceiling for the alert list endpoints (F111). The TopBar badge shows "99+". */
+const ALERTS_DEFAULT_LIMIT = 100;
+const ALERTS_MAX_LIMIT = 200;
+
 @Injectable()
 export class AlertsService {
   constructor(
@@ -39,13 +44,14 @@ export class AlertsService {
       category?: string;
       severity?: string;
       isAcknowledged?: string;
+      limit?: number;
     },
   ) {
-    const conditions: ReturnType<typeof sql>[] = [];
+    // Fail closed: an org-less caller must never see every tenant's alerts.
+    if (!orgId) return [];
+    const limit = clampInt(filters?.limit, ALERTS_DEFAULT_LIMIT, ALERTS_MAX_LIMIT, 1);
+    const conditions: ReturnType<typeof sql>[] = [sql`organization_id = ${orgId}::uuid`];
 
-    if (orgId) {
-      conditions.push(sql`organization_id = ${orgId}::uuid`);
-    }
     if (filters?.category) {
       conditions.push(sql`category = ${filters.category}`);
     }
@@ -57,29 +63,25 @@ export class AlertsService {
       conditions.push(sql`is_acknowledged = ${ack}`);
     }
 
-    if (conditions.length === 0) {
-      const result = await this.drizzleProvider.db.execute(
-        sql`SELECT ${ALERT_COLS} FROM alerts ORDER BY created_at DESC LIMIT 100`,
-      );
-      return result;
-    }
-
     const where = sql.join(conditions, sql` AND `);
     const result = await this.drizzleProvider.db.execute(
-      sql`SELECT ${ALERT_COLS} FROM alerts WHERE ${where} ORDER BY created_at DESC LIMIT 100`,
+      sql`SELECT ${ALERT_COLS} FROM alerts WHERE ${where} ORDER BY created_at DESC LIMIT ${limit}`,
     );
     return result;
   }
 
-  async listUnacknowledged(orgId: string | null) {
-    if (orgId) {
-      const result = await this.drizzleProvider.db.execute(
-        sql`SELECT ${ALERT_COLS} FROM alerts WHERE is_acknowledged = false AND organization_id = ${orgId}::uuid ORDER BY created_at DESC`,
-      );
-      return result;
-    }
+  /**
+   * Newest-first, capped (F111). The cap is deliberately the same 100 the TopBar badge
+   * already saturates at ("99+"), so the admin UI is unchanged while the payload stops
+   * growing with every alert nobody acknowledges.
+   */
+  async listUnacknowledged(orgId: string | null, limit?: number) {
+    if (!orgId) return [];
+    const cap = clampInt(limit, ALERTS_DEFAULT_LIMIT, ALERTS_MAX_LIMIT, 1);
     const result = await this.drizzleProvider.db.execute(
-      sql`SELECT ${ALERT_COLS} FROM alerts WHERE is_acknowledged = false ORDER BY created_at DESC`,
+      sql`SELECT ${ALERT_COLS} FROM alerts
+          WHERE is_acknowledged = false AND organization_id = ${orgId}::uuid
+          ORDER BY created_at DESC LIMIT ${cap}`,
     );
     return result;
   }
