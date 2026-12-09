@@ -328,40 +328,84 @@ export class FleetService implements OnApplicationBootstrap {
       // device "re-register cleanly") used to hit the old full UNIQUE(device_uuid) on the
       // INSERT below: a 500 on every check-in, forever. Migration 00105 makes the index
       // partial (WHERE deleted_at IS NULL); here the soft-deleted row is REVIVED instead of
-      // leaving a second row behind, so its history (OTA status, remote commands, hostname)
-      // stays attached to one device id. The revive is a clean re-registration, exactly like
-      // a brand-new phone: fresh token, org unassigned, SMS-gateway flag cleared (a
-      // super-admin re-grants both), identity/version fields taken from this request.
-      // Tailscale state is left alone — it describes the real phone, not the registry row.
-      const revived = await db.execute(
-        sql`UPDATE devices SET
-              deleted_at        = NULL,
-              device_token_hash = ${tokenHash},
-              organization_id   = NULL,
-              is_sms_gateway    = false,
-              app_version       = ${dto.appVersion},
-              version_code      = ${dto.versionCode},
-              model             = ${dto.model ?? null},
-              manufacturer      = ${dto.manufacturer ?? null},
-              os_version        = ${dto.osVersion ?? null},
-              android_id        = ${dto.androidId ?? null},
-              push_token        = ${dto.pushToken ?? null},
-              is_device_owner   = ${dto.isDeviceOwner},
-              last_active_trip  = ${dto.activeTrip},
-              last_seen_at      = now(),
-              last_checkin_at   = now(),
-              updated_at        = now()
-            WHERE id = (
-              SELECT id FROM devices
-              WHERE device_uuid = ${dto.deviceUuid} AND deleted_at IS NOT NULL
-              ORDER BY deleted_at DESC
-              LIMIT 1
-            )
-            RETURNING id, organization_id`,
-      );
-      const revivedRow = (
-        revived as unknown as { id: string; organization_id: string | null }[]
-      )[0];
+      // leaving a second row behind, so its history stays attached to one device id.
+      //
+      // Revive ONLY when the hardware second factor matches: the submitted android_id must
+      // be present and equal the one stored on the deleted row (the same two-factor rule as
+      // token recovery below). A bare device_uuid is a bearer identifier that can leak; on
+      // a mismatch (or an unknown stored android_id) a FRESH row is inserted instead —
+      // the partial unique index allows it next to the soft-deleted one.
+      //
+      // The revive is a clean re-registration, exactly like a brand-new phone: fresh
+      // token, org unassigned, SMS-gateway flag cleared (a super-admin re-grants both),
+      // identity/version fields taken from this request, and the Tailscale intent reset
+      // (desired = off, hostname/ip/status/pending command cleared). `tailscale_applied`
+      // is kept so a phone that is still on the tailnet is sent a `down`. Work queued for
+      // the old registration is cancelled in the same transaction: pending/sent remote
+      // commands are failed, and non-installed OTA rows are failed at the attempt ceiling
+      // (never re-offered) — a super-admin redeploys deliberately.
+      const submittedAndroidId = dto.androidId?.trim() ?? '';
+      const revivedRow = submittedAndroidId
+        ? await db.transaction(async (tx) => {
+            const revived = (await tx.execute(
+              sql`UPDATE devices SET
+                    deleted_at        = NULL,
+                    device_token_hash = ${tokenHash},
+                    organization_id   = NULL,
+                    is_sms_gateway    = false,
+                    app_version       = ${dto.appVersion},
+                    version_code      = ${dto.versionCode},
+                    model             = ${dto.model ?? null},
+                    manufacturer      = ${dto.manufacturer ?? null},
+                    os_version        = ${dto.osVersion ?? null},
+                    android_id        = ${dto.androidId ?? null},
+                    push_token        = ${dto.pushToken ?? null},
+                    is_device_owner   = ${dto.isDeviceOwner},
+                    last_active_trip  = ${dto.activeTrip},
+                    tailscale_desired            = false,
+                    tailscale_online             = false,
+                    tailscale_ip                 = NULL,
+                    tailscale_hostname           = NULL,
+                    tailscale_last_seen          = NULL,
+                    tailscale_last_error         = NULL,
+                    tailscale_pending_command_id = NULL,
+                    tailscale_pending_action     = NULL,
+                    last_seen_at      = now(),
+                    last_checkin_at   = now(),
+                    updated_at        = now()
+                  WHERE id = (
+                    SELECT id FROM devices
+                    WHERE device_uuid = ${dto.deviceUuid}
+                      AND deleted_at IS NOT NULL
+                      AND btrim(android_id) = ${submittedAndroidId}
+                    ORDER BY deleted_at DESC
+                    LIMIT 1
+                  )
+                  RETURNING id, organization_id`,
+            )) as unknown as { id: string; organization_id: string | null }[];
+            const row = revived[0];
+            if (!row) return undefined;
+            await tx.execute(
+              sql`UPDATE device_remote_commands
+                  SET status       = 'failed',
+                      last_error   = 'cancelled: device re-registered',
+                      completed_at = now(),
+                      updated_at   = now()
+                  WHERE device_id = ${row.id}::uuid
+                    AND status IN ('pending', 'sent')`,
+            );
+            await tx.execute(
+              sql`UPDATE device_ota_status
+                  SET state      = 'failed'::ota_state,
+                      error      = 'cancelled: device re-registered',
+                      attempt    = GREATEST(attempt, ${OTA_MAX_ATTEMPTS}::int),
+                      updated_at = now()
+                  WHERE device_id = ${row.id}::uuid
+                    AND state <> 'installed'::ota_state`,
+            );
+            return row;
+          })
+        : undefined;
 
       const inserted = revivedRow
         ? [revivedRow]
