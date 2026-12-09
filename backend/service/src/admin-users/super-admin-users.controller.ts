@@ -12,6 +12,8 @@ import {
 import { AdminUsersService, CreateUserDto, UpdateUserDto } from './admin-users.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { Roles } from '../auth/roles.guard';
+import { CurrentUser } from '../auth/current-user.decorator';
+import type { RequestUser } from '../auth/auth.guard';
 import { UserRole } from '@strawboss/types';
 import { createUserSchema, updateUserSchema } from '@strawboss/validation';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
@@ -55,19 +57,41 @@ export class SuperAdminUsersController {
   /** PATCH /api/v1/super-admin/organizations/:orgId/users/:userId */
   @Patch(':userId')
   async update(
+    @CurrentUser() actor: RequestUser,
     @Param('orgId') orgId: string,
     @Param('userId') userId: string,
     @Body(new ZodValidationPipe(updateUserSchema)) dto: UpdateUserDto,
   ) {
     await this.organizationsService.findById(orgId);
-    return this.adminUsersService.updateUser(userId, orgId, dto);
+    return this.adminUsersService.updateUser(userId, orgId, dto, actor.id);
   }
 
   /** DELETE /api/v1/super-admin/organizations/:orgId/users/:userId */
   @Delete(':userId')
   @HttpCode(HttpStatus.NO_CONTENT)
-  async deactivate(@Param('orgId') orgId: string, @Param('userId') userId: string): Promise<void> {
+  async deactivate(
+    @CurrentUser() actor: RequestUser,
+    @Param('orgId') orgId: string,
+    @Param('userId') userId: string,
+  ): Promise<void> {
     await this.organizationsService.findById(orgId);
-    await this.adminUsersService.deactivateUser(userId, orgId);
+    await this.adminUsersService.deactivateUser(userId, orgId, actor.id);
+  }
+
+  /**
+   * GET /api/v1/super-admin/organizations/:orgId/users/:userId/pin
+   *
+   * Super-admin counterpart of `GET /admin/users/:id/pin`: the target must
+   * belong to the organization named in the path. Logged (who, whose; never
+   * the PIN itself).
+   */
+  @Get(':userId/pin')
+  async revealPin(
+    @CurrentUser() actor: RequestUser,
+    @Param('orgId') orgId: string,
+    @Param('userId') userId: string,
+  ) {
+    await this.organizationsService.findById(orgId);
+    return this.adminUsersService.revealPin(userId, orgId, actor.id);
   }
 }

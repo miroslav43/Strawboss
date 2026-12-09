@@ -1,10 +1,40 @@
-import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+  Inject,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { sql } from 'drizzle-orm';
+import type { Logger as WinstonLogger } from 'winston';
+import { WINSTON_MODULE_PROVIDER } from 'nest-winston';
 import { DrizzleProvider } from '../database/drizzle.provider';
 import type { User, Locale } from '@strawboss/types';
 import { USER_TOUCH_THROTTLE_MS } from '@strawboss/types';
+import {
+  DeadlineExceededError,
+  SUPABASE_AUTH_CALL_DEADLINE_MS,
+  withDeadline,
+} from '../auth/jwks-fetch';
+import { PIN_PATTERN, pinToAuthPassword } from '../auth/pin-password';
+
+/** Shortest password accepted for an account that signs in with a real password. */
+const MIN_REAL_PASSWORD_LENGTH = 8;
+
+/** The 503 for "Supabase Auth did not give us an answer" (timeout, network, 5xx). */
+function authProviderUnavailable(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    error: 'Service Unavailable',
+    code: 'AUTH_PROVIDER_UNAVAILABLE',
+    message: 'Serviciul de autentificare nu este disponibil momentan. Încearcă din nou.',
+  });
+}
 
 @Injectable()
 export class ProfileService {
@@ -21,10 +51,12 @@ export class ProfileService {
   constructor(
     private readonly drizzleProvider: DrizzleProvider,
     private readonly configService: ConfigService,
+    @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: WinstonLogger,
   ) {
     this.supabase = createClient(
       configService.get<string>('SUPABASE_URL')!,
       configService.get<string>('SUPABASE_SERVICE_ROLE_KEY')!,
+      { auth: { autoRefreshToken: false, persistSession: false } },
     );
   }
 
@@ -212,40 +244,213 @@ export class ProfileService {
     return this.findByUserId(userId);
   }
 
+  /**
+   * Change the caller's credential.
+   *
+   * What "password" means depends on the account, and getting that wrong is
+   * what made this endpoint unusable for most of the fleet (F115):
+   *
+   *  - Accounts created from the admin console sign in with username + PIN. Their
+   *    Supabase Auth password is `sb_<PIN>` (see `pinToAuthPassword`), so the
+   *    "current password" the user types is their 4-digit PIN, and changing it
+   *    means choosing a new 4-digit PIN — stored in `users.pin` (what the admin
+   *    sees) AND as the new Auth password, kept in step.
+   *  - Accounts with a real password (legacy / super_admin) keep the plain flow.
+   *
+   * Which kind this account is cannot be read from a column (every account has a
+   * `users.pin`, including ones whose Auth password was changed to something
+   * else), so it is established the only reliable way: by signing in with the
+   * credential the user supplied. A 4-digit `currentPassword` is tried as a PIN;
+   * anything else as a real password.
+   *
+   * Every failure is explicit — a stable `code` plus a message the UI can show —
+   * and the caller's other sessions are left alone (only the temporary
+   * verification session this method opens is revoked).
+   */
   async changePassword(
     userId: string,
     currentPassword: string,
     newPassword: string,
   ): Promise<void> {
-    if (!newPassword || newPassword.length < 6) {
-      throw new BadRequestException('New password must be at least 6 characters');
+    const emailRows = (await this.drizzleProvider.db.execute(sql`
+      SELECT email FROM users WHERE id = ${userId}::uuid AND deleted_at IS NULL LIMIT 1
+    `)) as unknown as { email: string }[];
+    if (!emailRows.length) {
+      throw new NotFoundException('User profile not found');
+    }
+    const email = emailRows[0].email;
+
+    const mode: 'pin' | 'password' = PIN_PATTERN.test(currentPassword) ? 'pin' : 'password';
+    const currentAuthPassword =
+      mode === 'pin' ? pinToAuthPassword(currentPassword) : currentPassword;
+    if (!(await this.verifyAuthPassword(email, currentAuthPassword))) {
+      throw new BadRequestException({
+        error: 'Bad Request',
+        code: 'CURRENT_PASSWORD_INCORRECT',
+        message:
+          mode === 'pin'
+            ? 'PIN-ul curent este incorect.'
+            : 'Parola curentă este incorectă. Dacă te autentifici cu un PIN, introdu PIN-ul curent de 4 cifre.',
+      });
     }
 
-    // Fetch the user to get their email for re-authentication
-    const user = await this.findByUserId(userId);
+    if (mode === 'password') {
+      if (newPassword.length < MIN_REAL_PASSWORD_LENGTH) {
+        throw new BadRequestException({
+          error: 'Bad Request',
+          code: 'PASSWORD_TOO_SHORT',
+          message: `Parola nouă trebuie să aibă cel puțin ${MIN_REAL_PASSWORD_LENGTH} caractere.`,
+        });
+      }
+      await this.setAuthPassword(userId, newPassword);
+      this.winston.log('flow', 'Password changed', {
+        context: 'ProfileService',
+        userId,
+        kind: 'password',
+      });
+      return;
+    }
 
-    // Verify current password by attempting sign-in with the user client
-    const anonKey = this.configService.getOrThrow<string>('NEXT_PUBLIC_SUPABASE_ANON_KEY');
-    const supabaseUrl = this.configService.getOrThrow<string>('SUPABASE_URL');
-    const userClient = createClient(supabaseUrl, anonKey, {
+    // PIN account.
+    if (!PIN_PATTERN.test(newPassword)) {
+      throw new BadRequestException({
+        error: 'Bad Request',
+        code: 'INVALID_PIN',
+        message: 'Contul tău se autentifică cu PIN: noul PIN trebuie să aibă exact 4 cifre.',
+      });
+    }
+
+    // Auth first, then `users`. Auth is what the user actually signs in with, so
+    // if the process dies between the two, they still hold a working credential
+    // (the one they just chose) and only the PIN the admin can see is stale — the
+    // reverse order would leave them with a PIN that no longer opens anything.
+    await this.setAuthPassword(userId, pinToAuthPassword(newPassword));
+    try {
+      await this.drizzleProvider.db.execute(sql`
+        UPDATE users SET pin = ${newPassword}, updated_at = NOW()
+        WHERE id = ${userId}::uuid AND deleted_at IS NULL
+      `);
+    } catch (err) {
+      // Compensate: put the old PIN back in Auth so both stores agree again.
+      try {
+        const { error } = await withDeadline(
+          this.supabase.auth.admin.updateUserById(userId, {
+            password: pinToAuthPassword(currentPassword),
+          }),
+          SUPABASE_AUTH_CALL_DEADLINE_MS,
+          'auth.admin.updateUserById (revert)',
+        );
+        if (error) throw new Error(error.message);
+      } catch (revertErr) {
+        this.winston.error('PIN change: users update failed AND Auth revert failed — out of sync', {
+          context: 'ProfileService',
+          userId,
+          error: revertErr instanceof Error ? revertErr.message : String(revertErr),
+        });
+      }
+      this.logger.error(
+        `PIN change rolled back for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new InternalServerErrorException({
+        error: 'Internal Server Error',
+        code: 'PIN_SYNC_FAILED',
+        message: 'PIN-ul nu a putut fi salvat. PIN-ul vechi rămâne valabil.',
+      });
+    }
+
+    this.winston.log('flow', 'PIN changed', { context: 'ProfileService', userId, kind: 'pin' });
+  }
+
+  /**
+   * Is `password` the account's current Supabase Auth password? Answered by
+   * actually signing in with the public anon key, exactly as a login would.
+   *
+   * `true`/`false` only for a definite answer. Anything that is not one (the
+   * service timed out, is rate-limiting, is down) is thrown as an explicit error
+   * — never folded into `false`, which would tell a user with the right PIN that
+   * it was wrong.
+   */
+  private async verifyAuthPassword(email: string, password: string): Promise<boolean> {
+    const url = this.configService.getOrThrow<string>('SUPABASE_URL');
+    // `SUPABASE_ANON_KEY` is the backend's own name for it; the `NEXT_PUBLIC_`
+    // one is what the Next.js build uses and what older deployments only have.
+    const anonKey =
+      this.configService.get<string>('SUPABASE_ANON_KEY') ||
+      this.configService.get<string>('NEXT_PUBLIC_SUPABASE_ANON_KEY');
+    if (!anonKey) {
+      this.logger.error('Neither SUPABASE_ANON_KEY nor NEXT_PUBLIC_SUPABASE_ANON_KEY is set');
+      throw new ServiceUnavailableException({
+        error: 'Service Unavailable',
+        code: 'ANON_KEY_NOT_CONFIGURED',
+        message: 'Schimbarea parolei nu este disponibilă: serverul nu este configurat complet.',
+      });
+    }
+
+    const client = createClient(url, anonKey, {
       auth: { autoRefreshToken: false, persistSession: false },
     });
-    const { error: signInError } = await userClient.auth.signInWithPassword({
-      email: user.email,
-      password: currentPassword,
-    });
-    if (signInError) {
-      throw new BadRequestException('Current password is incorrect');
-    }
-    // Invalidate the verification session immediately — we don't need it
-    await userClient.auth.signOut();
 
-    const { error } = await this.supabase.auth.admin.updateUserById(userId, {
-      password: newPassword,
-    });
-
-    if (error) {
-      throw new BadRequestException(error.message || 'Failed to change password');
+    let result: Awaited<ReturnType<typeof client.auth.signInWithPassword>>;
+    try {
+      result = await withDeadline(
+        client.auth.signInWithPassword({ email, password }),
+        SUPABASE_AUTH_CALL_DEADLINE_MS,
+        'auth.signInWithPassword',
+      );
+    } catch (err) {
+      if (err instanceof DeadlineExceededError) throw authProviderUnavailable();
+      throw err;
     }
+
+    const { error } = result;
+    if (!error) {
+      // Revoke ONLY the verification session just opened. `scope: 'local'` is
+      // the point: supabase-js's default (`global`) would sign the user out of
+      // every device, this request's own session included.
+      void client.auth.signOut({ scope: 'local' }).catch(() => undefined);
+      return true;
+    }
+    if (error.status === 429) {
+      throw new HttpException(
+        {
+          error: 'Too Many Requests',
+          code: 'AUTH_RATE_LIMITED',
+          message: 'Prea multe încercări. Așteaptă puțin și încearcă din nou.',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (error.status === 400 || error.status === 401 || error.status === 422) return false;
+    this.logger.warn(`Password verification inconclusive: ${error.name}/${error.status}`);
+    throw authProviderUnavailable();
+  }
+
+  /** Set the Auth password through the admin API; failures become explicit errors. */
+  private async setAuthPassword(userId: string, password: string): Promise<void> {
+    let result: Awaited<ReturnType<SupabaseClient['auth']['admin']['updateUserById']>>;
+    try {
+      result = await withDeadline(
+        this.supabase.auth.admin.updateUserById(userId, { password }),
+        SUPABASE_AUTH_CALL_DEADLINE_MS,
+        'auth.admin.updateUserById',
+      );
+    } catch (err) {
+      if (err instanceof DeadlineExceededError) throw authProviderUnavailable();
+      throw err;
+    }
+    const { error } = result;
+    if (!error) return;
+
+    // 4xx: Auth rejected the password itself (weak/too long) — the user can fix
+    // that, so say so. Anything else is Auth being unwell.
+    if (typeof error.status === 'number' && error.status >= 400 && error.status < 500) {
+      throw new BadRequestException({
+        error: 'Bad Request',
+        code: 'PASSWORD_REJECTED',
+        message: error.message || 'Parola nouă a fost respinsă.',
+      });
+    }
+    this.logger.error(`Auth password update failed for ${userId}: ${error.message}`);
+    throw authProviderUnavailable();
   }
 }

@@ -23,6 +23,24 @@ import { createUserSchema, updateUserSchema } from '@strawboss/validation';
 import { UploadsService } from '../uploads/uploads.service';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
 
+/**
+ * The caller's organization, or a 403. AuthGuard already refuses every non-
+ * super_admin without one, and `@Roles(admin)` keeps super_admin out of this
+ * controller — so this cannot fire today. It is here so these handlers stay
+ * fail-closed on their own: a null `organizationId` must never reach a query as
+ * "no organization filter".
+ */
+function requireOrg(user: RequestUser): string {
+  if (!user.organizationId) {
+    throw new ForbiddenException({
+      error: 'Forbidden',
+      code: 'NO_ORGANIZATION',
+      message: 'Contul nu este asociat unei organizații',
+    });
+  }
+  return user.organizationId;
+}
+
 @Controller('admin/users')
 @Roles(UserRole.admin)
 export class AdminUsersController {
@@ -34,7 +52,7 @@ export class AdminUsersController {
   /** GET /api/v1/admin/users */
   @Get()
   list(@CurrentUser() user: RequestUser) {
-    return this.adminUsersService.listUsers(user.organizationId);
+    return this.adminUsersService.listUsers(requireOrg(user));
   }
 
   /** POST /api/v1/admin/users */
@@ -43,10 +61,7 @@ export class AdminUsersController {
     @CurrentUser() user: RequestUser,
     @Body(new ZodValidationPipe(createUserSchema)) dto: CreateUserDto,
   ) {
-    if (user.organizationId === null) {
-      throw new ForbiddenException('Super admin must use the organizations API to assign an org');
-    }
-    return this.adminUsersService.createUser(user.organizationId, dto);
+    return this.adminUsersService.createUser(requireOrg(user), dto);
   }
 
   /** PATCH /api/v1/admin/users/:id */
@@ -56,14 +71,26 @@ export class AdminUsersController {
     @Param('id') id: string,
     @Body(new ZodValidationPipe(updateUserSchema)) dto: UpdateUserDto,
   ) {
-    return this.adminUsersService.updateUser(id, user.organizationId, dto);
+    return this.adminUsersService.updateUser(id, requireOrg(user), dto, user.id);
   }
 
   /** DELETE /api/v1/admin/users/:id */
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   async deactivate(@CurrentUser() user: RequestUser, @Param('id') id: string): Promise<void> {
-    await this.adminUsersService.deactivateUser(id, user.organizationId);
+    await this.adminUsersService.deactivateUser(id, requireOrg(user), user.id);
+  }
+
+  /**
+   * GET /api/v1/admin/users/:id/pin
+   *
+   * Returns the target user's login PIN. Explicit and logged (who revealed
+   * whose PIN, never the PIN) — the list/detail responses still carry `pin` for
+   * the current admin-web, but this is the endpoint to use from now on.
+   */
+  @Get(':id/pin')
+  revealPin(@CurrentUser() user: RequestUser, @Param('id') id: string) {
+    return this.adminUsersService.revealPin(id, requireOrg(user), user.id);
   }
 
   /**
@@ -89,7 +116,8 @@ export class AdminUsersController {
     }
 
     // Verify the target user belongs to the caller's org before touching disk
-    await this.adminUsersService.getById(id, user.organizationId);
+    const orgId = requireOrg(user);
+    await this.adminUsersService.getById(id, orgId);
 
     const saved = await this.uploadsService.saveAvatar({
       userId: id,
@@ -97,7 +125,7 @@ export class AdminUsersController {
       stream: file.file,
     });
 
-    return this.adminUsersService.setUserAvatar(id, user.organizationId, saved.url);
+    return this.adminUsersService.setUserAvatar(id, orgId, saved.url);
   }
 }
 
