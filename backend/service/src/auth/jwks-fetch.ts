@@ -1,3 +1,5 @@
+import * as jose from 'jose';
+
 /**
  * Deadlines for the JWKS path of AuthGuard — the one place a user request waits
  * on the network before it can be authenticated.
@@ -29,6 +31,32 @@ export const JWKS_FETCH_TIMEOUT_MS = 5_000;
  * Well under nginx's 60s proxy timeout, so the caller gets a real answer.
  */
 export const JWKS_VERIFY_DEADLINE_MS = 8_000;
+
+/**
+ * How long a key set that was good once may keep verifying tokens while the
+ * JWKS endpoint is failing (stale-if-error). Signing keys rotate on the scale
+ * of weeks; a day bounds how long a key that has since been REVOKED could still
+ * be trusted during an outage, without making a short Supabase blip look like
+ * an outage of ours.
+ */
+export const JWKS_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The per-request users/organizations lookup that follows token verification.
+ * Same reasoning as above: the pool (max 4/replica) can queue for minutes behind
+ * a connection storm (2026-12-02: check-in p95 26-164 s), and a request that
+ * waits that long answers neither 200 nor a useful error. Well under nginx's
+ * 60 s so the caller gets a real 503.
+ */
+export const USER_CTX_DEADLINE_MS = 5_000;
+
+/**
+ * One call to Supabase Auth (admin create/update/delete, or a password sign-in).
+ * supabase-js has no timeout of its own; a hung call would otherwise hold the
+ * request — and, inside a transaction, a pool connection and a row lock —
+ * indefinitely.
+ */
+export const SUPABASE_AUTH_CALL_DEADLINE_MS = 10_000;
 
 /** Statuses whose Response may not carry a body (the constructor throws). */
 const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 103, 204, 205, 304]);
@@ -103,4 +131,34 @@ export function withDeadline<T>(work: Promise<T>, ms: number, label: string): Pr
     timer = setTimeout(() => reject(new DeadlineExceededError(label, ms)), ms);
   });
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Did `jose.jwtVerify(token, remoteJwks)` fail because the SIGNING KEYS could
+ * not be obtained — as opposed to the token being bad?
+ *
+ * The distinction decides the status code: a bad token is a 401, which makes
+ * every client force a token refresh and retry; a key-fetch failure is OUR
+ * problem (or Supabase's) and says nothing about the token, so it is a 503.
+ *
+ * Infrastructure failures, all of which surface from the single shared JWKS
+ * download inside jose's `getKey()`:
+ *  - our own `DeadlineExceededError` and jose's `JWKSTimeout`;
+ *  - `JWKSInvalid`: the endpoint answered with something that is not a key set;
+ *  - the bare `JOSEError` base class. jose throws it from exactly two places,
+ *    both in `fetchJwks` (non-200 response; body that is not JSON) — checked
+ *    against jose 6.2.2, `grep "new JOSEError("`;
+ *  - anything that is not a jose error at all: the download itself failed
+ *    (`TypeError: fetch failed`, DNS, connection reset, an abort).
+ *
+ * Everything else jose raises is about the token or about which key it names
+ * (`JWTExpired`, `JWSSignatureVerificationFailed`, `JWKSNoMatchingKey`, ...) and
+ * stays a 401.
+ */
+export function isJwksUnavailableError(err: unknown): boolean {
+  if (err instanceof DeadlineExceededError) return true;
+  if (err instanceof jose.errors.JWKSTimeout) return true;
+  if (err instanceof jose.errors.JWKSInvalid) return true;
+  if (err instanceof jose.errors.JOSEError) return err.code === 'ERR_JOSE_GENERIC';
+  return true;
 }

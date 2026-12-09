@@ -1,6 +1,8 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
   ServiceUnavailableException,
@@ -16,7 +18,6 @@ import {
   type FeatureKey,
   type FeatureOverrides,
   type Locale,
-  DEFAULT_LOCALE,
   normalizeLocale,
 } from '@strawboss/types';
 import { DrizzleProvider } from '../database/drizzle.provider';
@@ -24,8 +25,11 @@ import { FeaturesService } from '../features/features.service';
 import {
   boundedJwksFetch,
   DeadlineExceededError,
+  isJwksUnavailableError,
   JWKS_FETCH_TIMEOUT_MS,
+  JWKS_STALE_MAX_AGE_MS,
   JWKS_VERIFY_DEADLINE_MS,
+  USER_CTX_DEADLINE_MS,
   withDeadline,
 } from './jwks-fetch';
 
@@ -40,6 +44,11 @@ const EXPECTED_AUDIENCE = 'authenticated';
 
 /** What one `loadUserContext` round-trip yields, and what the TTL cache holds. */
 interface UserContext {
+  /**
+   * `users.role` as the DATABASE has it. The JWT's role claim is only ever a
+   * hint that has to agree with this value — see the check in `canActivate`.
+   */
+  role: string;
   isActive: boolean;
   organizationId: string | null;
   organizationSlug: string | null;
@@ -91,12 +100,29 @@ export interface RequestUser {
    * replica, which is right for a rare org-wide event but disproportionate
    * for one user's language preference.
    *
-   * `DEFAULT_LOCALE` for super_admin: that role never runs the users/
-   * organizations query in the first place (it is exempt from the org lookup
-   * below), so there is no row to read a locale from — this is a placeholder,
-   * not a reflection of any preference that role actually set.
+   * super_admin has a locale like everyone else: since the guard now verifies
+   * that role against the database too, its row is read and this is its own
+   * `users.locale`.
    */
   locale: Locale;
+}
+
+/** The 503 every "could not authenticate because WE could not look something up" path returns. */
+function authUnavailable(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    error: 'Service Unavailable',
+    message: 'Autentificare temporar indisponibilă',
+    i18nKey: 'errors.authUnavailable',
+  });
+}
+
+/** `name/code: message` of an arbitrary thrown value, for a log line. */
+function describeError(err: unknown): string {
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code;
+    return `${err.name}${typeof code === 'string' ? `/${code}` : ''}: ${err.message}`;
+  }
+  return String(err);
 }
 
 @Injectable()
@@ -111,25 +137,49 @@ export class AuthGuard implements CanActivate {
    */
   private jwks: ReturnType<typeof jose.createRemoteJWKSet> | null = null;
 
+  /**
+   * The last key set jose downloaded successfully (jose writes `uat` + `jwks`
+   * into this object after every good fetch — its documented `jwksCache`
+   * option). Lives on the guard rather than inside `this.jwks`, so it survives
+   * the `this.jwks = null` reset and is what stale-if-error falls back to when
+   * the JWKS endpoint is failing.
+   */
+  private readonly jwksCache: { uat?: number; jwks?: jose.JSONWebKeySet } = {};
+
+  /** Last time a "serving from last-known keys" warning was logged (throttle). */
+  private lastStaleKeysWarnAt = 0;
+
   /** TTL (ms) for the per-instance user-context cache below. */
   private static readonly USER_CTX_TTL_MS = 60_000;
+  /**
+   * How long past its TTL a cached context may still be served when the
+   * database lookup FAILS (never otherwise). Bounds how long a deactivation can
+   * be missed during an outage; outside an outage the TTL above is the bound.
+   */
+  private static readonly USER_CTX_STALE_IF_ERROR_MS = 10 * 60_000;
   /** Hard cap on cached entries; evicted FIFO on overflow. */
   private static readonly USER_CTX_MAX_ENTRIES = 5_000;
 
   /**
-   * Per-replica in-memory cache of `loadUserContext` results, keyed by
-   * `${userId}:${role}`. Every authenticated request would otherwise run the
-   * users/organizations lookup — at ~30 phones that's ~6 queries/s just for
-   * auth. Negative results (soft-deleted / missing user → `null`) are cached
-   * too, so a phone with a deleted account can't hammer the DB every request.
+   * Per-replica in-memory cache of `loadUserContext` results, keyed by user id.
+   * Every authenticated request would otherwise run the users/organizations
+   * lookup — at ~30 phones that's ~6 queries/s just for auth. Negative results
+   * (soft-deleted / missing user → `null`) are cached too, so a phone with a
+   * deleted account can't hammer the DB every request.
+   *
+   * ONLY a successful lookup is ever stored. A lookup that threw (connection
+   * timeout, pool exhaustion, the deadline below) is neither stored as `null`
+   * — which would present a database blip as "account does not exist" for a
+   * minute — nor allowed to evict a good entry.
    *
    * Map iteration order == insertion order, which gives us cheap FIFO
    * eviction once `USER_CTX_MAX_ENTRIES` is exceeded (see `getUserContext`).
    *
    * Constraint this cache introduces (accepted per plan): deactivating a
-   * user (`is_active = false`) now takes up to `USER_CTX_TTL_MS` (60s) to
-   * propagate per backend replica — the JWT itself still expires hourly
-   * regardless, so this doesn't extend the outer bound on access.
+   * user (`is_active = false`) or changing their role now takes up to
+   * `USER_CTX_TTL_MS` (60s) to propagate per backend replica — the JWT itself
+   * still expires hourly regardless, so this doesn't extend the outer bound on
+   * access.
    */
   private readonly userCtxCache = new Map<
     string,
@@ -148,6 +198,16 @@ export class AuthGuard implements CanActivate {
     }
   >();
 
+  /**
+   * Lookups in flight, so a burst of requests for the same user (the admin
+   * dashboard fires a dozen in parallel) shares ONE query instead of queueing a
+   * dozen behind a 4-connection pool. Every promise stored here is wrapped in
+   * `withDeadline`, so it settles within `USER_CTX_DEADLINE_MS` whatever the
+   * database does and the entry can never wedge — the lesson of the JWKS
+   * incident (jwks-fetch.ts) applied to the one other shared wait.
+   */
+  private readonly userCtxInflight = new Map<string, Promise<UserContext | null>>();
+
   constructor(
     private readonly configService: ConfigService,
     private readonly reflector: Reflector,
@@ -161,13 +221,16 @@ export class AuthGuard implements CanActivate {
    * enforce the `is_active = true` check on every protected request.
    *
    * Returns `null` when the user has been soft-deleted (deleted_at IS NOT NULL)
-   * or does not exist.
+   * or does not exist. THROWS on any database/infrastructure failure — callers
+   * must never read that as "no such user".
+   *
+   * `role` is selected so the caller can compare it with the role claim in the
+   * JWT; the claim alone is never trusted (see `canActivate`).
    */
-  private async loadUserContext(userId: string, role: string): Promise<UserContext | null> {
-    if (!userId) return null;
-
+  private async loadUserContext(userId: string): Promise<UserContext | null> {
     const result = await this.drizzleProvider.db.execute(sql`
       SELECT
+        u.role::text AS "role",
         u.is_active AS "isActive",
         u.organization_id AS "organizationId",
         u.locale,
@@ -180,6 +243,7 @@ export class AuthGuard implements CanActivate {
       LIMIT 1
     `);
     const rows = result as unknown as {
+      role: string;
       isActive: boolean;
       organizationId: string | null;
       locale: string | null;
@@ -190,12 +254,14 @@ export class AuthGuard implements CanActivate {
     const row = rows[0];
     if (!row) return null;
 
-    // super_admin lives outside any org — drop the org fields to mirror the
-    // previous behaviour. It therefore has no flags of its own either. (This
-    // branch is unreachable from canActivate today — see the class comment
-    // above `locale` — but kept correct in case that ever changes.)
-    if (role === 'super_admin') {
+    // super_admin lives outside any org — drop the org fields, so it has no
+    // flags and no season of its own either. Keyed on the role the DATABASE
+    // reports, not the one in the token: this branch is reached for every
+    // super_admin request, which is the whole point of F11 (a token claiming
+    // super_admin is checked against a row that really says so).
+    if (row.role === 'super_admin') {
       return {
+        role: row.role,
         isActive: row.isActive,
         organizationId: null,
         organizationSlug: null,
@@ -208,6 +274,7 @@ export class AuthGuard implements CanActivate {
     // Resolved HERE, inside the cached path, so the registry walk happens once
     // per cache miss rather than on every request.
     return {
+      role: row.role,
       isActive: row.isActive,
       organizationId: row.organizationId,
       organizationSlug: row.organizationSlug,
@@ -224,32 +291,86 @@ export class AuthGuard implements CanActivate {
   /**
    * `loadUserContext`, fronted by the per-replica TTL cache described above.
    * Hit (fresh) → return the cached value as-is (including cached `null`).
-   * Miss / expired → query, then store, evicting the oldest entry first (FIFO
-   * via Map insertion order) if we're at capacity.
+   * Miss / expired → query (deduplicated, deadline-bounded), then store,
+   * evicting the oldest entry first (FIFO via Map insertion order) if we're at
+   * capacity.
+   *
+   * A failed lookup is a 503 — never a 401, never cached. If an entry for this
+   * user exists and is no older than `USER_CTX_STALE_IF_ERROR_MS`, it is served
+   * instead (stale-if-error): the account was valid minutes ago and the outage
+   * is ours, so phones in the field keep working through it.
    */
-  private async getUserContext(userId: string, role: string): Promise<UserContext | null> {
-    const key = `${userId}:${role}`;
+  private async getUserContext(userId: string): Promise<UserContext | null> {
     const now = Date.now();
     // Synchronous and non-blocking: returns the last known value and refreshes
     // in the background, so Redis latency never lands on the request path.
     const gen = this.featuresService.cacheGeneration();
-    const cached = this.userCtxCache.get(key);
+    const cached = this.userCtxCache.get(userId);
     if (cached && cached.gen === gen && now - cached.at < AuthGuard.USER_CTX_TTL_MS) {
       return cached.ctx;
     }
 
-    const ctx = await this.loadUserContext(userId, role);
+    let lookup = this.userCtxInflight.get(userId);
+    if (!lookup) {
+      lookup = withDeadline(
+        this.loadUserContext(userId),
+        USER_CTX_DEADLINE_MS,
+        'loadUserContext',
+      ).finally(() => {
+        this.userCtxInflight.delete(userId);
+      });
+      this.userCtxInflight.set(userId, lookup);
+    }
+
+    let ctx: UserContext | null;
+    try {
+      ctx = await lookup;
+    } catch (err) {
+      // Database, pool or deadline: says nothing about the token or the account.
+      this.logger.warn(`User-context lookup failed (${describeError(err)})`);
+      if (cached?.ctx && now - cached.at < AuthGuard.USER_CTX_STALE_IF_ERROR_MS) {
+        return cached.ctx;
+      }
+      throw authUnavailable();
+    }
 
     // Refresh-in-place would leave a stale insertion position, so drop
     // before re-inserting to keep FIFO eviction meaningful for hot keys.
-    this.userCtxCache.delete(key);
+    this.userCtxCache.delete(userId);
     if (this.userCtxCache.size >= AuthGuard.USER_CTX_MAX_ENTRIES) {
       const oldestKey = this.userCtxCache.keys().next().value;
       if (oldestKey !== undefined) this.userCtxCache.delete(oldestKey);
     }
-    this.userCtxCache.set(key, { at: now, gen, ctx });
+    this.userCtxCache.set(userId, { at: now, gen, ctx });
 
     return ctx;
+  }
+
+  /**
+   * Verify `token` against the last key set jose downloaded successfully, for
+   * the case where the JWKS endpoint is failing right now.
+   *
+   * Returns the payload on success, `null` when that is not possible (no key set
+   * yet, too old, or the token names a key we do not hold — which could be a
+   * rotation we have not seen or a forgery, so it must not be called invalid).
+   * A genuine token fault (expired, bad signature, wrong issuer) is thrown and
+   * stays a 401.
+   */
+  private async verifyWithLastKnownKeys(
+    token: string,
+    options: jose.JWTVerifyOptions,
+  ): Promise<jose.JWTPayload | null> {
+    const { uat, jwks } = this.jwksCache;
+    if (!jwks || typeof uat !== 'number' || Date.now() - uat > JWKS_STALE_MAX_AGE_MS) {
+      return null;
+    }
+    try {
+      const { payload } = await jose.jwtVerify(token, jose.createLocalJWKSet(jwks), options);
+      return payload;
+    } catch (err) {
+      if (err instanceof jose.errors.JWKSNoMatchingKey) return null;
+      throw err;
+    }
   }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -298,39 +419,61 @@ export class AuthGuard implements CanActivate {
         }));
       } else {
         // Modern asymmetric JWT (ECC P-256 / RS256) — verify via Supabase JWKS.
+        const verifyOptions: jose.JWTVerifyOptions = {
+          algorithms: ['ES256', 'RS256'],
+          issuer: acceptedIssuers,
+          audience: EXPECTED_AUDIENCE,
+        };
         if (!this.jwks) {
           this.jwks = jose.createRemoteJWKSet(
             new URL(`${supabaseUrl}/auth/v1/.well-known/jwks.json`),
             {
               timeoutDuration: JWKS_FETCH_TIMEOUT_MS,
               [jose.customFetch]: boundedJwksFetch(JWKS_FETCH_TIMEOUT_MS),
+              [jose.jwksCache]: this.jwksCache as jose.JWKSCacheInput,
             },
           );
         }
+        const jwks = this.jwks;
         try {
           ({ payload } = await withDeadline(
-            jose.jwtVerify(token, this.jwks, {
-              algorithms: ['ES256', 'RS256'],
-              issuer: acceptedIssuers,
-              audience: EXPECTED_AUDIENCE,
-            }),
+            jose.jwtVerify(token, jwks, verifyOptions),
             JWKS_VERIFY_DEADLINE_MS,
             'JWKS jwtVerify',
           ));
         } catch (err) {
-          // The signing keys could not be obtained in time. That says nothing
-          // about the token, so it is a 503, not a 401: a 401 makes every
-          // client force a token refresh and retry, for a fault on our side.
+          // Anything that is about the token (expired, bad signature, unknown
+          // key) is the caller's problem and stays a 401 via the catch below.
+          if (!isJwksUnavailableError(err)) throw err;
+
+          // The signing keys could not be obtained. That says nothing about the
+          // token, so it must not be a 401: a 401 makes every client force a
+          // token refresh and retry, for a fault that is not theirs.
+          //
+          // A hung download wedges jose's shared fetch, so drop the key set and
+          // let the next request start clean. Compare-and-set: a slow request
+          // that timed out late must not discard the fresh set a newer request
+          // has already built.
           if (err instanceof DeadlineExceededError || err instanceof jose.errors.JWKSTimeout) {
-            this.jwks = null;
-            this.logger.warn(`JWKS unavailable, key set reset: ${err.message}`);
-            throw new ServiceUnavailableException({
-              error: 'Service Unavailable',
-              message: 'Autentificare temporar indisponibilă',
-              i18nKey: 'errors.authUnavailable',
-            });
+            if (this.jwks === jwks) this.jwks = null;
           }
-          throw err;
+
+          // Stale-if-error: the keys we fetched earlier are still good for a
+          // token they sign. Only when we hold none (cold start, or older than
+          // JWKS_STALE_MAX_AGE_MS) is the answer 503.
+          const stale = await this.verifyWithLastKnownKeys(token, verifyOptions);
+          if (!stale) {
+            this.logger.warn(`JWKS unavailable, no usable cached keys: ${describeError(err)}`);
+            throw authUnavailable();
+          }
+          const now = Date.now();
+          if (now - this.lastStaleKeysWarnAt > 30_000) {
+            this.lastStaleKeysWarnAt = now;
+            this.logger.warn(
+              `JWKS unavailable, verified with last-known keys: ${describeError(err)}`,
+            );
+          }
+          payload = stale;
         }
       }
 
@@ -341,9 +484,6 @@ export class AuthGuard implements CanActivate {
         (payload.user_role as string | undefined) ??
         (payload.role as string | undefined) ??
         '';
-
-      let organizationId = (appMeta?.organization_id as string | undefined) ?? null;
-      let organizationSlug = (appMeta?.organization_slug as string | undefined) ?? null;
 
       const sub = (payload.sub as string) ?? '';
 
@@ -357,69 +497,90 @@ export class AuthGuard implements CanActivate {
         throw new UnauthorizedException('Invalid token identity');
       }
 
-      // Block inactive / soft-deleted users from any protected endpoint, and
-      // always DB-derive org membership — never trust a bare/missing org
-      // claim from the token as "unscoped". super_admin accounts are exempt
-      // from the org lookup (they live outside any org) but still pass
-      // through the is_active check to prevent a soft-deleted super_admin
-      // from retaining access.
-      let disabledFeatures: FeatureKey[] = [];
-      let activeSeasonYear: number | null = null;
-      // super_admin never runs the users/organizations query below, so there is
-      // no row to read a locale from — DEFAULT_LOCALE mirrors how
-      // activeSeasonYear defaults to null for the same reason.
-      let locale: Locale = DEFAULT_LOCALE;
-      if (role !== 'super_admin') {
-        const ctx = await this.getUserContext(sub, role);
-        if (!ctx) {
-          // i18n (Task 6.4): thrown BEFORE `request.user` is assigned below,
-          // so AllExceptionsFilter has no `RequestUser.locale` to read for
-          // this one — it falls back to Accept-Language / DEFAULT_LOCALE,
-          // same as every other locale-less rejection (see that filter's
-          // `resolveLocale` doc comment). `message` is the Romanian safety
-          // net; `i18nKey` is what actually renders in the caller's locale.
-          throw new UnauthorizedException({
-            error: 'Unauthorized',
-            message: 'Cont inexistent sau șters',
-            i18nKey: 'errors.accountNotFound',
-          });
-        }
-        if (!ctx.isActive) {
-          // Same locale caveat as above — even though `ctx.locale` IS known
-          // here (the user row loaded fine, just `is_active = false`), this
-          // is deliberately not threaded through as a one-off override; see
-          // the filter's `resolveLocale` comment for why.
-          throw new UnauthorizedException({
-            error: 'Unauthorized',
-            message: 'Cont inactiv',
-            i18nKey: 'errors.accountInactive',
-          });
-        }
-        organizationId = ctx.organizationId;
-        organizationSlug = ctx.organizationSlug;
-        disabledFeatures = ctx.disabledFeatures;
-        activeSeasonYear = ctx.activeSeasonYear;
-        locale = ctx.locale;
+      // The token's claims are NOT the source of truth for who this is — the
+      // `users` row is, for EVERY role, super_admin included. The role claim is
+      // copied into the JWT from `users.role` when the token is issued (a
+      // Supabase auth hook), so a token can outlive the row it was issued for:
+      // the account may since have been deactivated, deleted, demoted, or —
+      // before the grants on `users` were revoked — had its own role column
+      // rewritten to mint a more powerful token. So on every protected request:
+      //   - the row must exist and be active (not soft-deleted, not disabled);
+      //   - its role must equal the token's role claim;
+      //   - org membership is read from the row, never from a claim.
+      // `getUserContext` answers from a 60 s per-replica cache, so this costs
+      // one query per user per minute, not one per request.
+      const ctx = await this.getUserContext(sub);
+      if (!ctx) {
+        // i18n (Task 6.4): thrown BEFORE `request.user` is assigned below,
+        // so AllExceptionsFilter has no `RequestUser.locale` to read for
+        // this one — it falls back to Accept-Language / DEFAULT_LOCALE,
+        // same as every other locale-less rejection (see that filter's
+        // `resolveLocale` doc comment). `message` is the Romanian safety
+        // net; `i18nKey` is what actually renders in the caller's locale.
+        throw new UnauthorizedException({
+          error: 'Unauthorized',
+          message: 'Cont inexistent sau șters',
+          i18nKey: 'errors.accountNotFound',
+        });
+      }
+      if (!ctx.isActive) {
+        // Same locale caveat as above — even though `ctx.locale` IS known
+        // here (the user row loaded fine, just `is_active = false`), this
+        // is deliberately not threaded through as a one-off override; see
+        // the filter's `resolveLocale` comment for why.
+        throw new UnauthorizedException({
+          error: 'Unauthorized',
+          message: 'Cont inactiv',
+          i18nKey: 'errors.accountInactive',
+        });
+      }
+      if (ctx.role !== role) {
+        // A 401, not a 403: the token no longer describes this account, and
+        // signing in again (or the client's token refresh) issues one that does.
+        throw new UnauthorizedException({
+          error: 'Unauthorized',
+          code: 'ROLE_CHANGED',
+          message: 'Rolul contului s-a schimbat. Autentifică-te din nou.',
+        });
+      }
+      // Every role except super_admin works inside exactly one organization. A
+      // row without one would otherwise reach handlers that read a null
+      // `organizationId` as "no filter" and list every tenant's data
+      // (reports, alerts, the admin user list). Refuse it here, once, instead of
+      // trusting each of those call sites to remember.
+      if (ctx.role !== 'super_admin' && !ctx.organizationId) {
+        throw new ForbiddenException({
+          error: 'Forbidden',
+          code: 'NO_ORGANIZATION',
+          message: 'Contul nu este asociat unei organizații',
+        });
       }
 
       request.user = {
         id: sub,
         email: (payload.email as string) ?? '',
         role,
-        organizationId,
-        organizationSlug,
-        disabledFeatures,
-        activeSeasonYear,
-        locale,
+        organizationId: ctx.organizationId,
+        organizationSlug: ctx.organizationSlug,
+        disabledFeatures: ctx.disabledFeatures,
+        activeSeasonYear: ctx.activeSeasonYear,
+        locale: ctx.locale,
       } satisfies RequestUser;
 
       return true;
     } catch (err) {
-      // Surface our own auth-rejection reasons untouched so clients can
-      // distinguish "inactive" from "bad token".
-      if (err instanceof UnauthorizedException) throw err;
-      // Keys unavailable is not a bad token — keep the 503 (see the JWKS branch).
-      if (err instanceof ServiceUnavailableException) throw err;
+      // Surface our own rejections untouched — 401 reasons (inactive, role
+      // changed, ...), the 403 for an org-less account, and the 503 for keys or
+      // the database being unavailable — so clients can tell them from "bad token".
+      if (err instanceof HttpException) throw err;
+      // What is left is a token that did not verify (jose errors: expired, bad
+      // signature, wrong issuer, malformed) or something unexpected. Expired
+      // tokens are routine, so only the unexpected ones are worth a warning.
+      if (err instanceof jose.errors.JOSEError) {
+        this.logger.debug(`Token rejected (${describeError(err)})`);
+      } else {
+        this.logger.warn(`Token verification failed unexpectedly (${describeError(err)})`);
+      }
       throw new UnauthorizedException('Invalid or expired token');
     }
   }
