@@ -124,39 +124,156 @@ _ensure_swarm() {
   fi
 }
 
-# Build the two app-tier images, tagged with the current git short-sha + :latest.
-# The Dockerfiles are self-contained (they install + build the workspace inside),
-# so no host pnpm build is needed. Sets STRAWBOSS_IMAGE_TAG.
+# ---------------------------------------------------------------------------
+# Git-clean guard + image tag (F19/F21).
+#
+# Images are tagged with the git short-sha and Swarm runs `<sha>`. Two failure modes
+# this closes:
+#   - a dirty tree built under the sha of HEAD: the tag LIES about what is inside
+#     (F19: three untracked report tabs went live under a tag that did not contain
+#     them) and a later "same sha" deploy is a silent Swarm no-op;
+#   - `:latest` pointing at an old image while the stack default was `:latest`.
+# So: IMAGE_TAG is ALWAYS the git short-sha (no `latest` fallback), a dirty tree is
+# refused unless --allow-dirty (then the tag is `<sha>-dirty-<timestamp>`, never
+# `:latest`), and `:latest` is re-pointed only AFTER the rollout converged.
+# ---------------------------------------------------------------------------
+
+# Paths whose untracked files end up INSIDE the images (build inputs). Untracked
+# files elsewhere (PDFs, scratch notes) are ignored; tracked changes ANYWHERE count.
+_BUILD_INPUT_PATHS=(apps/admin-web packages backend Dockerfile.backend Dockerfile.admin
+                    package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json
+                    tsconfig.json turbo.json .npmrc)
+
+# Prints one line per dirty entry (empty output = clean).
+_git_dirty_entries() {
+  git -C "$STRAWBOSS_ROOT" status --porcelain --untracked-files=no 2>/dev/null
+  git -C "$STRAWBOSS_ROOT" ls-files --others --exclude-standard -- "${_BUILD_INPUT_PATHS[@]}" 2>/dev/null \
+    | sed 's/^/?? /'
+}
+
+# HEAD sha + a hash of the dirty entries: detects the tree moving during a build
+# (the auto-commit routine, or an editor, can change it while docker builds).
+_git_fingerprint() {
+  local head dirty
+  head="$(git -C "$STRAWBOSS_ROOT" rev-parse HEAD 2>/dev/null)" || return 1
+  dirty="$(_git_dirty_entries | LC_ALL=C sort | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')"
+  echo "$head:$dirty"
+}
+
+# Decide the image tag; refuses a dirty tree. Sets STRAWBOSS_IMAGE_TAG and
+# STRAWBOSS_TAG_DIRTY (0|1). $1 = "allow" to accept a dirty tree.
+_resolve_image_tag() {
+  local allow="${1:-}" sha dirty
+  sha="$(git -C "$STRAWBOSS_ROOT" rev-parse --short HEAD 2>/dev/null)" || {
+    error "Not a git checkout (or no commits) — cannot derive IMAGE_TAG. A deploy needs a git short-sha tag."
+    return 1
+  }
+  dirty="$(_git_dirty_entries)"
+  STRAWBOSS_TAG_DIRTY=0
+  if [ -n "$dirty" ]; then
+    if [ "$allow" != "allow" ]; then
+      error "Working tree is DIRTY — refusing to build a production image tagged with the sha of HEAD ($sha)."
+      echo "$dirty" | head -n 15 | sed 's/^/      /' >&2
+      [ "$(echo "$dirty" | wc -l | tr -d ' ')" -le 15 ] || echo "      ... ($(echo "$dirty" | wc -l | tr -d ' ') entries)" >&2
+      error "Commit (or stash) first, so the tag matches the code. To deploy anyway: ./strawboss.sh prod --allow-dirty"
+      return 1
+    fi
+    sha="${sha}-dirty-$(date +%Y%m%d%H%M%S)"
+    STRAWBOSS_TAG_DIRTY=1
+    warn "Deploying a DIRTY tree under tag $sha (--allow-dirty). :latest will NOT be moved."
+  fi
+  STRAWBOSS_IMAGE_TAG="$sha"
+}
+
+# Build the two app-tier images, tagged ONLY with $STRAWBOSS_IMAGE_TAG (set by
+# _resolve_image_tag). `:latest` is moved after a successful rollout (see
+# _wait_stack_converged). The Dockerfiles are self-contained (they install + build
+# the workspace inside), so no host pnpm build is needed.
 _build_prod_images() {
-  local tag
-  tag="$(git -C "$STRAWBOSS_ROOT" rev-parse --short HEAD 2>/dev/null || echo latest)"
+  local tag="$STRAWBOSS_IMAGE_TAG" before after
   header "Building app-tier images (tag: $tag)"
+  before="$(_git_fingerprint)" || before=""
   docker build -f "$STRAWBOSS_ROOT/Dockerfile.backend" \
-    -t "strawboss-backend:$tag" -t "strawboss-backend:latest" "$STRAWBOSS_ROOT"
+    -t "strawboss-backend:$tag" "$STRAWBOSS_ROOT"
   docker build -f "$STRAWBOSS_ROOT/Dockerfile.admin" \
     --build-arg NEXT_PUBLIC_SUPABASE_URL="$NEXT_PUBLIC_SUPABASE_URL" \
     --build-arg NEXT_PUBLIC_SUPABASE_ANON_KEY="$NEXT_PUBLIC_SUPABASE_ANON_KEY" \
     --build-arg NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL:-https://nortiauno.com}" \
-    -t "strawboss-admin:$tag" -t "strawboss-admin:latest" "$STRAWBOSS_ROOT"
+    -t "strawboss-admin:$tag" "$STRAWBOSS_ROOT"
+  after="$(_git_fingerprint)" || after=""
+  if [ "$STRAWBOSS_TAG_DIRTY" -eq 0 ] && [ "$before" != "$after" ]; then
+    # The tree moved while docker was building: the images may contain files that are not
+    # in the commit this tag names. Drop the tags so a mislabelled image cannot be deployed.
+    docker rmi "strawboss-backend:$tag" "strawboss-admin:$tag" >/dev/null 2>&1 || true
+    error "The git tree changed DURING the build (HEAD or working files moved). Images discarded — re-run."
+    return 1
+  fi
   success "Images built: strawboss-backend:$tag, strawboss-admin:$tag"
-  STRAWBOSS_IMAGE_TAG="$tag"
 }
 
-# @cmd stack:deploy "Build + rolling-deploy the app-tier Swarm stack"
+# Wait until backend + admin finished rolling to $1 (tag) with all replicas up, or
+# fail on rollback/pause/timeout. `docker stack deploy` returns as soon as the update
+# is ACCEPTED; the 30 s monitor window / auto-rollback happen afterwards.
+_wait_stack_converged() {
+  local tag="$1" waited=0 limit="${STRAWBOSS_DEPLOY_WAIT:-420}" svc full img state rep ok
+  info "Waiting for the rollout to converge (max ${limit}s; set STRAWBOSS_DEPLOY_WAIT to change)..."
+  while [ "$waited" -lt "$limit" ]; do
+    ok=1
+    for svc in strawboss-backend strawboss-admin; do
+      full="${STRAWBOSS_STACK}_${svc}"
+      # `|| true`: a transient docker error must not abort the whole deploy under `set -e`;
+      # the empty value just keeps `ok=0` and the loop polls again.
+      img="$(docker service inspect "$full" --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' 2>/dev/null | sed -E 's/@sha256:.*$//' || true)"
+      state="$(docker service inspect "$full" --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}' 2>/dev/null || true)"
+      rep="$(docker service ls --format '{{.Name}} {{.Replicas}}' 2>/dev/null | awk -v n="$full" '$1 == n {print $2}' || true)"
+      case "$state" in
+        rollback_started|rollback_completed|rollback_paused|paused)
+          error "$full did NOT roll out (update state: $state). Swarm rolled back / paused; :latest left untouched."
+          error "Inspect: ./strawboss.sh stack:status   |   docker service ps $full --no-trunc"
+          return 1 ;;
+        updating) ok=0 ;;
+      esac
+      [ "${img##*:}" = "$tag" ] || ok=0
+      [ -n "$rep" ] && [ "${rep%%/*}" = "${rep#*/}" ] || ok=0
+    done
+    if [ "$ok" -eq 1 ]; then success "Rollout converged on $tag."; return 0; fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  error "Rollout did not converge within ${limit}s — :latest left untouched. Check: ./strawboss.sh stack:status"
+  return 1
+}
+
+# @cmd stack:deploy "Build + rolling-deploy the app-tier Swarm stack [--allow-dirty]"
 cmd_stack__deploy() {
+  local allow=""
+  for arg in "$@"; do
+    case "$arg" in
+      --allow-dirty) allow="allow" ;;
+      *) error "Unknown option: $arg  (supported: --allow-dirty)"; return 1 ;;
+    esac
+  done
   header "Deploying Swarm stack '$STRAWBOSS_STACK'"
   require_cmd docker
   _load_env
   _validate_prod_env
+  # Fail fast, before touching Swarm, perms or building anything.
+  _resolve_image_tag "$allow" || return 1
   _ensure_swarm
   _ensure_docker_volume_perms
-  _build_prod_images
+  _build_prod_images || return 1
   info "Rolling update (start-first, health-gated, auto-rollback)..."
   # _load_env exported the .env vars; docker stack deploy interpolates them.
   IMAGE_TAG="$STRAWBOSS_IMAGE_TAG" docker stack deploy \
     -c "$STRAWBOSS_ROOT/docker-stack.yml" --resolve-image never "$STRAWBOSS_STACK"
   docker image prune -f >/dev/null 2>&1 || true
-  success "Deployed. Watch convergence: ./strawboss.sh stack:status"
+  _wait_stack_converged "$STRAWBOSS_IMAGE_TAG" || return 1
+  if [ "$STRAWBOSS_TAG_DIRTY" -eq 0 ]; then
+    docker tag "strawboss-backend:$STRAWBOSS_IMAGE_TAG" strawboss-backend:latest
+    docker tag "strawboss-admin:$STRAWBOSS_IMAGE_TAG" strawboss-admin:latest
+    success "Re-tagged :latest -> $STRAWBOSS_IMAGE_TAG"
+  fi
+  success "Deployed $STRAWBOSS_IMAGE_TAG. Status: ./strawboss.sh stack:status"
 }
 
 # @cmd stack:status "Show app-tier Swarm services + tasks"
