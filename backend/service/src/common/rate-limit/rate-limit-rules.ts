@@ -1,0 +1,137 @@
+/**
+ * The central throttle table: which unauthenticated / high-abuse routes get which
+ * budget. One place, so a limit change is a one-line diff and the whole policy is
+ * reviewable at a glance.
+ *
+ * Evaluated by `rate-limit.hook.ts` BEFORE routing (and before AuthGuard), on the
+ * canonical decoded path. Budgets are fixed windows (Redis INCR + EXPIRE) and are
+ * deliberately generous for legitimate use; they exist to stop a script, not a
+ * person.
+ *
+ * Decisions that are NOT in this table:
+ *  - the per-beneficiary wrong-PIN lockout stays in `PinThrottleService` (it needs
+ *    to know whether the PIN was right);
+ *  - the per-username lockout for /auth/resolve is below as `AUTH_RESOLVE_USER`
+ *    because its key comes from the request body (checked in `preValidation`).
+ */
+
+export interface RateRule {
+  /** Redis namespace + the label in the "limit exceeded" log line. */
+  name: string;
+  /** HTTP method this rule applies to, or `*` for any. */
+  method: 'GET' | 'POST' | '*';
+  /** Tested against the canonical (decoded, slash-collapsed) path. */
+  pattern: RegExp;
+  /**
+   * The counter key beyond the rule name. `ipKey` is the (IPv6-/64-normalised)
+   * client address, `match` the regex match so a rule can scope by route params.
+   */
+  key: (ipKey: string, match: RegExpMatchArray) => string;
+  limit: number;
+  windowSec: number;
+}
+
+/** Route params go into Redis keys: lower-case, strip anything odd, cap the length. */
+function slugPart(value: string | undefined): string {
+  return (value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .slice(0, 64);
+}
+
+const MINUTE = 60;
+const QUARTER_HOUR = 15 * 60;
+
+export const RATE_RULES: readonly RateRule[] = [
+  // Login username -> email resolver: an oracle for enumerating accounts.
+  {
+    name: 'auth-resolve-ip',
+    method: 'POST',
+    pattern: /^\/api\/v1\/auth\/resolve$/,
+    key: (ip) => ip,
+    limit: 20,
+    windowSec: MINUTE,
+  },
+  // Fleet device check-in. ~30 phones check in about once a minute each (plus
+  // wake/boot bursts), possibly from one office/carrier address — so this is a
+  // flood guard, not a fairness limit: 10 requests per second per address.
+  {
+    name: 'fleet-checkin-ip',
+    method: 'POST',
+    pattern: /^\/api\/v1\/fleet\/checkin$/,
+    key: (ip) => ip,
+    limit: 600,
+    windowSec: MINUTE,
+  },
+  // Everything under /public/* (portal, beneficiary info, arrival-CMR link).
+  {
+    name: 'public-ip',
+    method: '*',
+    pattern: /^\/api\/v1\/public\//,
+    key: (ip) => ip,
+    limit: 60,
+    windowSec: MINUTE,
+  },
+  // The arrival-CMR link page: a bearer-token URL, so lookups are capped tighter.
+  {
+    name: 'public-cmr-get-ip',
+    method: 'GET',
+    pattern: /^\/api\/v1\/public\/cmr\/[^/]+$/,
+    key: (ip) => ip,
+    limit: 30,
+    windowSec: MINUTE,
+  },
+  // Anonymous beneficiary lookup (company name / address / CUI by slug): an
+  // enumeration oracle.
+  {
+    name: 'public-beneficiary-info-ip',
+    method: 'GET',
+    pattern: /^\/api\/v1\/public\/portal\/[^/]+\/beneficiary\/[^/]+$/,
+    key: (ip) => ip,
+    limit: 30,
+    windowSec: MINUTE,
+  },
+  // PIN attempts on the public portal: every POST that carries a PIN/code
+  // (verify + submit, org-code and per-beneficiary variants), per address and per
+  // portal/beneficiary — a 4-digit space must not be walkable from one address.
+  {
+    name: 'public-pin-attempts',
+    method: 'POST',
+    pattern: /^\/api\/v1\/public\/portal\/([^/]+)\/(?:beneficiary\/([^/]+)\/)?(?:verify|requests)$/,
+    key: (ip, m) => `${ip}:${slugPart(m[1])}:${slugPart(m[2])}`,
+    limit: 10,
+    windowSec: QUARTER_HOUR,
+  },
+];
+
+/** The rules whose method and path match this request, in table order. */
+export function matchRules(
+  method: string,
+  canonicalPath: string,
+): Array<{
+  rule: RateRule;
+  match: RegExpMatchArray;
+}> {
+  const out: Array<{ rule: RateRule; match: RegExpMatchArray }> = [];
+  for (const rule of RATE_RULES) {
+    if (rule.method !== '*' && rule.method !== method) continue;
+    const match = canonicalPath.match(rule.pattern);
+    if (match) out.push({ rule, match });
+  }
+  return out;
+}
+
+/** POST /auth/resolve — per-username budget with progressive lockout (key from the body). */
+export const AUTH_RESOLVE_PATH = '/api/v1/auth/resolve';
+export const AUTH_RESOLVE_USER = {
+  name: 'auth-resolve-user',
+  limit: 10,
+  windowSec: QUARTER_HOUR,
+  /**
+   * 15 min, then 30 min, then 1 h (repeating) for repeated offences within a day.
+   * Capped at an hour on purpose: the lock is keyed on the USERNAME, so anyone who
+   * knows a username can lock it — the cap bounds what that costs a field worker.
+   */
+  lockoutStepsSec: [900, 1800, 3600],
+  strikeTtlSec: 24 * 60 * 60,
+} as const;
