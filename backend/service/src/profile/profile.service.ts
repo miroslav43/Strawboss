@@ -24,6 +24,7 @@ import {
 } from '../auth/jwks-fetch';
 import { PIN_PATTERN, pinToAuthPassword, validateNewPin } from '../auth/pin-password';
 import { CredentialThrottleService } from './credential-throttle.service';
+import { deadlineFetch } from '../common/http/fetch-with-deadline';
 
 /** Shortest password accepted for an account that signs in with a real password. */
 const MIN_REAL_PASSWORD_LENGTH = 8;
@@ -58,7 +59,11 @@ export class ProfileService {
     this.supabase = createClient(
       configService.get<string>('SUPABASE_URL')!,
       configService.get<string>('SUPABASE_SERVICE_ROLE_KEY')!,
-      { auth: { autoRefreshToken: false, persistSession: false } },
+      {
+        auth: { autoRefreshToken: false, persistSession: false },
+        // F06: Auth admin calls abort at the deadline instead of holding a socket.
+        global: { fetch: deadlineFetch(SUPABASE_AUTH_CALL_DEADLINE_MS) },
+      },
     );
   }
 
@@ -464,6 +469,7 @@ export class ProfileService {
 
     const client = createClient(url, anonKey, {
       auth: { autoRefreshToken: false, persistSession: false },
+      global: { fetch: deadlineFetch(SUPABASE_AUTH_CALL_DEADLINE_MS) },
     });
 
     let result: Awaited<ReturnType<typeof client.auth.signInWithPassword>>;

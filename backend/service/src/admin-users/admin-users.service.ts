@@ -26,6 +26,7 @@ import {
   withDeadline,
 } from '../auth/jwks-fetch';
 import { PIN_PATTERN, pinToAuthPassword } from '../auth/pin-password';
+import { deadlineFetch } from '../common/http/fetch-with-deadline';
 
 /** Anything a transaction or the root db handle can run SQL through. */
 type SqlExecutor = Pick<PostgresJsDatabase, 'execute'>;
@@ -137,6 +138,9 @@ export class AdminUsersService {
     const serviceKey = this.configService.getOrThrow<string>('SUPABASE_SERVICE_ROLE_KEY');
     this.supabaseAdmin = createClient(url, serviceKey, {
       auth: { autoRefreshToken: false, persistSession: false },
+      // F06: every Auth admin call really aborts at the deadline (withDeadline
+      // above only stops waiting; the socket would otherwise stay open).
+      global: { fetch: deadlineFetch(SUPABASE_AUTH_CALL_DEADLINE_MS) },
     });
   }
 
