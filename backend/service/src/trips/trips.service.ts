@@ -288,7 +288,8 @@ export class TripsService implements OnModuleInit {
    * auto-upsert errored out. Idempotent: only rows with trip_id IS NULL.
    */
   async onModuleInit(): Promise<void> {
-    // F43: let an admin/transporter DELIVERY-CMR upload complete an aux trip.
+    // F43: let an admin/dispatcher DELIVERY-CMR upload complete an aux trip
+    // (the hook runs only on the admin route — see CmrScansService.uploadForRequest).
     // Registered here (not injected the other way round) because CmrScansModule
     // is a leaf that TripsModule imports — a back-reference would be a cycle.
     this.cmrScansService.registerDeliveryHook((ctx) => this.completeAuxiliaryOnDeliveryScan(ctx));
@@ -1790,7 +1791,7 @@ export class TripsService implements OnModuleInit {
    * UPDATE, so consult the domain map first — if `AUX_COMPLETE` ever leaves
    * `loaded`, this fails loudly instead of silently completing a trip the state
    * machine no longer allows. `requireTokenUnused` makes the public link
-   * one-time; the admin/transporter upload path does not need it, but marks the
+   * one-time; the admin/dispatcher upload path does not need it, but marks the
    * link used so the driver cannot upload a second document afterwards.
    *
    * Returns false when nothing matched (already completed / cancelled / not

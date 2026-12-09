@@ -72,7 +72,8 @@ interface AttachMeta {
  * A registry instead of an import of `TripsService`: this module is a leaf that
  * `TripsModule` imports, so a back-reference would be a module cycle. The one
  * registrant today is `TripsService` (completes an auxiliary trip whose delivery
- * CMR has just been uploaded by an admin/transporter — F43).
+ * CMR has just been uploaded by an admin/dispatcher — F43). Hooks run only when
+ * the caller opts in (`uploadForRequest(..., { runDeliveryHooks: true })`).
  */
 export type DeliveryScanHook = (ctx: {
   orgId: string;
@@ -155,8 +156,9 @@ export class CmrScansService {
    * Deliberately `attachScan`, NOT `attachWithHooks`: this route is open to
    * `loader_operator`, and a delivery-kind upload here must only FILE the document.
    * Completing an auxiliary trip (loaded -> completed, F43) is an office decision
-   * made through `uploadForRequest` (admin/dispatcher, and the transporter form),
-   * not something a field role can trigger by hand-crafting `?kind=delivery`.
+   * made through `uploadForRequest` with `runDeliveryHooks` (the admin/dispatcher
+   * route only), not something a field role can trigger by hand-crafting
+   * `?kind=delivery`.
    */
   async uploadForTrip(orgId: string, tripId: string, input: SaveCmrScanInput, kind: CmrScanKind) {
     const target = await this.resolveTargetFromTrip(orgId, tripId);
@@ -168,20 +170,27 @@ export class CmrScansService {
     });
   }
 
-  /** Admin/dispatcher/transporter: manual upload or override, addressed by request. */
+  /**
+   * Admin/dispatcher/transporter: manual upload or override, addressed by request.
+   *
+   * `runDeliveryHooks` is an explicit opt-in that ONLY the admin/dispatcher route
+   * passes: there a `delivery` scan also completes the auxiliary trip (F43). Every
+   * other caller (the transporter form, any future one) just files the document,
+   * so a new caller fails safe instead of inheriting the power to close trips.
+   */
   async uploadForRequest(
     orgId: string,
     requestId: string,
     input: SaveCmrScanInput,
     kind: CmrScanKind,
+    opts: { runDeliveryHooks?: boolean } = {},
   ) {
     const target = await this.resolveTargetFromRequest(orgId, requestId);
     const saved = await this.saveFile(input, kind);
-    return this.attachWithHooks(orgId, target, saved, {
-      kind,
-      source: input.source,
-      pageCount: input.pageCount,
-    });
+    const meta: AttachMeta = { kind, source: input.source, pageCount: input.pageCount };
+    return opts.runDeliveryHooks === true
+      ? this.attachWithHooks(orgId, target, saved, meta)
+      : this.attachScan(orgId, target, saved, meta);
   }
 
   /**

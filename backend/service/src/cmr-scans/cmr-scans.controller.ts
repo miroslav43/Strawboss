@@ -111,7 +111,9 @@ export class CmrScansController {
 
   /**
    * Admin/dispatcher override: upload (or replace) a CMR straight from the
-   * requests page — either end, depending on `?kind=`.
+   * requests page — either end, depending on `?kind=`. The only route that opts
+   * into the delivery hooks: a `delivery` scan here also completes a `loaded`
+   * auxiliary trip (F43).
    */
   @Post('trip-request/:requestId')
   @RequireFeature('documents.cmr_scan')
@@ -134,6 +136,7 @@ export class CmrScansController {
         source: 'admin_upload',
       },
       kind,
+      { runDeliveryHooks: true },
     );
   }
 
