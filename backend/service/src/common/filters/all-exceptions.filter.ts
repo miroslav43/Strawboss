@@ -122,6 +122,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
      */
     let code: string | undefined;
     let feature: string | undefined;
+    /**
+     * Structured context a throw site attached under `details` (e.g. F15's
+     * TRANSITION_NOT_ALLOWED `{ currentStatus, event, available }`, F44's
+     * AUX_TRIP_NOT_UNPLANNABLE). Sent back as a `details` key — additive, distinct
+     * from the flat fieldErrors/formErrors spread above.
+     */
+    let errorDetails: Record<string, unknown> | undefined;
     /** The raw message of an unexpected (non-Http) exception — log only, never sent. */
     let internalDetail: string | undefined;
 
@@ -179,6 +186,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
         if (typeof resp.code === 'string') code = resp.code;
         if (typeof resp.feature === 'string') feature = resp.feature;
+        if (resp.details && typeof resp.details === 'object' && !Array.isArray(resp.details)) {
+          errorDetails = resp.details as Record<string, unknown>;
+        }
       }
     } else {
       /*
@@ -270,6 +280,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       ...(details ? details : {}),
       ...(code ? { code } : {}),
       ...(feature ? { feature } : {}),
+      ...(errorDetails ? { details: errorDetails } : {}),
       timestamp: new Date().toISOString(),
       ...(requestId ? { requestId } : {}),
     });
