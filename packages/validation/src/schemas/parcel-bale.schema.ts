@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { uuidSchema } from '../helpers/uuid.js';
+import { MAX_BALES_PER_LOAD } from '../helpers/quantity-caps.js';
 
 /**
  * Body for `POST /api/v1/parcels/:id/override-bales`. Each field is the TARGET
@@ -20,5 +21,6 @@ export const overrideBalesSchema = z
 /** Body for `POST /api/v1/parcels/:id/transfer-to-depot`. */
 export const transferToDepotSchema = z.object({
   destinationId: uuidSchema,
-  baleCount: z.number().int().positive(),
+  // N04: a transfer is booked as a load — same ceiling as createBaleLoadSchema.
+  baleCount: z.number().int().positive().max(MAX_BALES_PER_LOAD),
 });

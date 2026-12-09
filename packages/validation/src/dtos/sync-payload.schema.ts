@@ -11,8 +11,10 @@ export const syncMutationSchema = z.object({
   idempotencyKey: z.string().min(1),
 });
 
+// The phone sends at most 100 per push (dequeue(100)); SyncService.push enforces the
+// same MAX_PUSH_MUTATIONS — this only makes the limit visible at validation time.
 export const syncPushRequestSchema = z.object({
-  mutations: z.array(syncMutationSchema),
+  mutations: z.array(syncMutationSchema).max(100),
 });
 
 export const syncPullRequestSchema = z.object({

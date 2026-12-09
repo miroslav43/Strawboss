@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { uuidSchema } from '../helpers/uuid.js';
+import { MAX_BALES_PER_LOAD } from '../helpers/quantity-caps.js';
 
 export const startLoadingSchema = z.object({
   loaderId: uuidSchema.optional(),
@@ -167,7 +168,9 @@ export const forceStatusSchema = z
     status: tripStatusEnum,
     reason: z.string().optional(),
     expectedStatus: tripStatusEnum.optional(),
-    baleCount: z.number().int().positive().optional(),
+    // N04: the bale_loads row this writes is capped like any other load (the DB
+    // CHECK of 00106 repeats it) — a typo answers 400 here instead of a 500.
+    baleCount: z.number().int().positive().max(MAX_BALES_PER_LOAD).optional(),
     parcelId: uuidSchema.optional(),
     sourceDepotId: uuidSchema.optional(),
     idempotencyKey: uuidSchema.optional(),
@@ -201,7 +204,8 @@ export const registerLoadSchema = z
     loaderMachineId: uuidSchema,
     parcelId: uuidSchema.optional(),
     sourceDepotId: uuidSchema.optional(),
-    baleCount: z.number().int().positive(),
+    // N04: same ceiling as createBaleLoadSchema / the 00106 DB CHECK on bale_loads.
+    baleCount: z.number().int().positive().max(MAX_BALES_PER_LOAD),
     gpsLat: z.number().min(-90).max(90).optional(),
     gpsLon: z.number().min(-180).max(180).optional(),
     idempotencyKey: uuidSchema,
