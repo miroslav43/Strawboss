@@ -106,17 +106,25 @@ const BOOT_BACKFILL_DAYS = clampInt(
  * How long the one-time arrival-CMR link (`/<slug>/cmr/<token>`) stays valid,
  * counted from the moment the load was finished (F150). The token used to live
  * forever: an SMS found in an old phone, a screenshot or a forwarded message
- * could still upload "proof of delivery" months later. 30 days comfortably
- * outlasts the longest real haul + paperwork delay; override with
+ * could still upload "proof of delivery" months later. Override with
  * CMR_LINK_TTL_DAYS (1..365).
  *
- * DEPLOY NOTE: the TTL also applies to links ALREADY sent. An aux trip loaded on
- * day D has a dead link from D + TTL (GET -> 404 "Link invalid sau expirat"), so
- * if a backlog of old open links matters at deploy time, raise CMR_LINK_TTL_DAYS
- * for the rollout; the admin can always close such a trip by uploading the
- * delivery CMR from the requests page.
+ * WHY THE DEFAULT IS 120 DAYS (not 30) — DEPLOY SAFETY: the TTL also applies to
+ * links ALREADY sent. At the time this shipped (2026-12) ~53 auxiliary trips sat
+ * in `loaded` — the oldest since 2026-09-14 — each waiting for exactly this link
+ * (the public upload is their only automatic exit). A 30-day default would have
+ * turned every one of those links into a 404 "Link invalid sau expirat" the
+ * moment the new build went live. 120 days keeps the whole backlog uploadable
+ * (the oldest until ~2027-01-12) while still killing links that are months old.
+ *
+ * TODO(F150): once the `loaded` aux backlog is cleared (driver uploads after a
+ * `POST /trips/:id/cmr-link/resend`, an admin delivery-CMR upload, or
+ * force-status), lower the default to 30 — or set CMR_LINK_TTL_DAYS=30 in the
+ * stack env.
+ * The link-freshness checks (LINK_FRESH_SQL), the admin link info and the
+ * resend endpoint all read this one constant, so they stay consistent.
  */
-const CMR_LINK_TTL_DAYS = clampInt(Number(process.env.CMR_LINK_TTL_DAYS), 30, 365, 1);
+const CMR_LINK_TTL_DAYS = clampInt(Number(process.env.CMR_LINK_TTL_DAYS), 120, 365, 1);
 
 /**
  * Upper bound on how long a state transition waits for the CMR job to be queued
