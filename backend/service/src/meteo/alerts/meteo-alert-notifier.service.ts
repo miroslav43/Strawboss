@@ -6,7 +6,7 @@ import { MessageKind } from '@strawboss/types';
 import { tServer } from '../../common';
 import { DrizzleProvider } from '../../database/drizzle.provider';
 import { MESSAGING_SERVICE, type IMessagingService } from '../../messaging/messaging.tokens';
-import { NotificationsService } from '../../notifications/notifications.service';
+import { NotificationsService, type PushResult } from '../../notifications/notifications.service';
 import { localDate, localHour } from '../weather/grid';
 import { MeteoAlertsService } from './meteo-alerts.service';
 
@@ -111,11 +111,17 @@ export class MeteoAlertNotifierService {
         const locale = await this.notifications.localeForUser(u.id);
         const ids = pending.map((a) => a.id);
         const data = { type: 'meteo_alert', alertIds: ids };
+        let result: PushResult;
         if (count >= DAILY_CAP) {
-          await this.notifications.sendPush(u.id, 'push.meteoAlertDigestFinal', { count: pending.length }, data);
+          result = await this.notifications.sendPush(
+            u.id,
+            'push.meteoAlertDigestFinal',
+            { count: pending.length },
+            data,
+          );
         } else if (pending.length === 1) {
           const a = pending[0];
-          await this.notifications.sendPush(
+          result = await this.notifications.sendPush(
             u.id,
             'push.meteoAlert',
             {
@@ -128,8 +134,18 @@ export class MeteoAlertNotifierService {
             data,
           );
         } else {
-          await this.notifications.sendPush(u.id, 'push.meteoAlertDigest', { count: pending.length }, data);
+          result = await this.notifications.sendPush(
+            u.id,
+            'push.meteoAlertDigest',
+            { count: pending.length },
+            data,
+          );
         }
+        // F143: sendPush reports failure (no token, Expo HTTP/ticket error) in its
+        // result instead of throwing. Only an accepted push counts as "notified";
+        // anything else releases the cap slot below and leaves notified_at NULL so
+        // the next run tries again.
+        if (!result.ok) throw new Error(`push not accepted: ${result.error ?? 'unknown'}`);
         pushes++;
         pending.forEach((a) => sent.add(a.id));
       } catch (err) {
@@ -163,7 +179,7 @@ export class MeteoAlertNotifierService {
           );
           const intro = tServer(locale, 'meteo.email.intro');
           const footer = tServer(locale, 'meteo.email.footer');
-          await this.messaging.sendEmail({
+          const mail = await this.messaging.sendEmail({
             to: u.email,
             subject: tServer(locale, 'meteo.email.subject', { count: pending.length }),
             body: [intro, '', ...lines.map((l) => `- ${l}`), '', footer].join('\n'),
@@ -171,6 +187,11 @@ export class MeteoAlertNotifierService {
             kind: MessageKind.meteo_alert_digest,
             metadata: { orgId },
           });
+          // F143: a failed/refused email (Resend error, not configured, feature off)
+          // comes back as `ok: false`, not a throw — it must not stamp notified_at.
+          if (!mail.ok && !mail.skipped) {
+            throw new Error(`email not sent: ${mail.error ?? 'unknown'}`);
+          }
           emails++;
           pending.forEach((a) => sent.add(a.id));
         } catch (err) {

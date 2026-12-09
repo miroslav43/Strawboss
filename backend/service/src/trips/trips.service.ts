@@ -1919,8 +1919,9 @@ export class TripsService implements OnModuleInit {
       cmrUrl,
       baleCount: Number(row.bale_count ?? 0),
     });
+    let sms: Awaited<ReturnType<IMessagingService['sendSms']>>;
     try {
-      await this.messaging.sendSms({
+      sms = await this.messaging.sendSms({
         to: phone,
         body: tpl.body,
         kind: MessageKind.driver_arrival_cmr_link,
@@ -1935,6 +1936,14 @@ export class TripsService implements OnModuleInit {
         err: err instanceof Error ? { message: err.message } : err,
       });
       throw new ServiceUnavailableException('SMS-ul nu a putut fi trimis. Încercați din nou.');
+    }
+    // F143: sendSms reports a refusal (invalid number, SMS switched off for the org)
+    // in its result — the outbox row is already `failed` — instead of throwing. Do
+    // not tell the admin it went out.
+    if (!sms.ok && !sms.skipped) {
+      throw new BadRequestException(
+        `SMS-ul nu a fost trimis: ${sms.error ?? 'eroare necunoscută'}`,
+      );
     }
     this.winston.log('flow', 'Arrival-CMR link re-sent', {
       context: 'TripsService',
