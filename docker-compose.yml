@@ -12,7 +12,19 @@
 
 services:
   nginx:
-    image: nginx:alpine
+    # Pinned by DIGEST (F60), not by the floating `:alpine` tag. A recreate (reboot of the
+    # compose project, `docker compose up -d nginx`) used to pull whatever `:alpine` meant at
+    # that moment - nginx 1.29 -> 1.31 in one silent step. To move to a newer nginx, change
+    # this line on purpose (docker pull nginx:1.29-alpine; docker image inspect --format
+    # '{{index .RepoDigests 0}}'), test it (ops/README.md, "Testing the nginx config"), then
+    # recreate in a quiet window - a recreate briefly blips EVERY site on this VM.
+    #
+    # NOTE: the container running on 2026-12-09 is nginx 1.29.7 from an image that has NO
+    # repo digest recorded (pulled 2026-03-24; its tag has since moved), so its exact digest
+    # cannot be recovered offline. The pin below is nginx 1.29.8 - the same 1.29 series, the
+    # closest patch release available locally with a known digest. The next recreate
+    # therefore moves 1.29.7 -> 1.29.8.
+    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
     # infomeditatii.ro — proxy către uvicorn pe host (systemd infomeditatii.service :8000)
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -31,6 +43,14 @@ services:
       - default        # strawboss_default — shared bridge (foreign apps reachable by name)
       - strawboss-net  # Swarm overlay — reach the StrawBoss app-tier service VIPs
     restart: unless-stopped
+    # Bounded json-file logs (F61): the access log goes to stdout and the container's
+    # json-file log had NO rotation (it grew to ~1 GB). 5 x 50 MB = 250 MB ceiling.
+    # Takes effect only when the container is recreated.
+    logging:
+      driver: json-file
+      options:
+        max-size: '50m'
+        max-file: '5'
 
   certbot:
     image: certbot/certbot
@@ -45,6 +65,11 @@ services:
           sleep 12h & wait $${!};
         done"
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
 
 networks:
   # Created out-of-band by `./strawboss.sh prod` (docker network create --driver
