@@ -36,7 +36,7 @@ export class AlertsController {
   // `unacknowledged` list (538 rows / 165 days old and growing) was fetched by the
   // TopBar on every dashboard load.
   @Get()
-  @Roles('admin' as UserRole, 'dispatcher' as UserRole)
+  @Roles('admin' as UserRole, 'dispatcher' as UserRole, 'super_admin' as UserRole)
   list(
     @CurrentUser() user: RequestUser,
     @Query('category') category?: string,
@@ -53,7 +53,7 @@ export class AlertsController {
   }
 
   @Get('unacknowledged')
-  @Roles('admin' as UserRole, 'dispatcher' as UserRole)
+  @Roles('admin' as UserRole, 'dispatcher' as UserRole, 'super_admin' as UserRole)
   listUnacknowledged(@CurrentUser() user: RequestUser, @Query('limit') limit?: string) {
     return this.alertsService.listUnacknowledged(
       user.organizationId,

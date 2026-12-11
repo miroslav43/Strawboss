@@ -11,6 +11,7 @@ import {
   adminSimulatePushSchema,
   broadcastNotificationSchema,
   loaderRecallResponseSchema,
+  MAX_BALES_PER_PRODUCTION,
 } from '@strawboss/validation';
 import { RequireFeature } from '../features/require-feature.decorator';
 
@@ -26,7 +27,7 @@ const unregisterTokenSchema = z.object({
 
 const confirmParcelDoneSchema = z.object({
   assignmentId: z.string().uuid(),
-  baleCount: z.number().int().min(0).max(9999).optional(),
+  baleCount: z.number().int().min(0).max(MAX_BALES_PER_PRODUCTION).optional(),
   finishState: z.enum(['partial', 'total']).optional(),
 });
 
