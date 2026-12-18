@@ -143,6 +143,7 @@
     "errors": {
       "unknownUser": "A felhasználónév nem található. Kérjük, ellenőrizze a megadott adatokat.",
       "invalidCredentials": "Hibás felhasználónév vagy jelszó. Kérjük, próbálja újra.",
+      "serverUnavailable": "A szerver jelenleg nem válaszol. Kérjük, próbálja újra néhány perc múlva.",
       "noOrganization": "A fiókjához nincs szervezet hozzárendelve. Vegye fel a kapcsolatot az adminisztrátorral."
     }
   },

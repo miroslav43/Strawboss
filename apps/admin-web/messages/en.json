@@ -143,6 +143,7 @@
     "errors": {
       "unknownUser": "Username not found. Please check the details you entered.",
       "invalidCredentials": "Invalid username or password. Please try again.",
+      "serverUnavailable": "The server is not responding right now. Please try again in a few minutes.",
       "noOrganization": "Your account has no assigned organization. Contact the administrator."
     }
   },

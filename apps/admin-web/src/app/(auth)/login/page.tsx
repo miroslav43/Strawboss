@@ -28,20 +28,37 @@ const inputBase =
   'placeholder:text-stone-400 shadow-sm outline-none transition-colors ' +
   'focus:border-primary focus:ring-4 focus:ring-primary/15';
 
-/** Resolve a username to an email via the backend. Returns null on failure. */
-async function resolveLogin(login: string): Promise<string | null> {
-  if (login.includes('@')) return login;
+/** Give up on /auth/resolve after this long (the backend itself answers 503 at 8 s). */
+const RESOLVE_TIMEOUT_MS = 10_000;
+
+type ResolveResult = { kind: 'ok'; email: string } | { kind: 'notFound' } | { kind: 'unavailable' };
+
+/**
+ * Resolve a username to an email via the backend. `notFound` covers every answer the
+ * server actually gave (404, 429, 400…) and keeps the generic "invalid credentials" path,
+ * so the page is no username-enumeration oracle. `unavailable` is only a 5xx, a network
+ * error or our own timeout — the server is down, not the user wrong (14/15/18 Dec 2026:
+ * an outage was shown to users as "wrong password").
+ */
+async function resolveLogin(login: string): Promise<ResolveResult> {
+  if (login.includes('@')) return { kind: 'ok', email: login };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), RESOLVE_TIMEOUT_MS);
   try {
     const res = await fetch(apiV1Url('/auth/resolve'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ login }),
+      signal: ac.signal,
     });
-    if (!res.ok) return null;
+    if (res.status >= 500) return { kind: 'unavailable' };
+    if (!res.ok) return { kind: 'notFound' };
     const data = (await res.json()) as { email?: string };
-    return data.email ?? null;
+    return data.email ? { kind: 'ok', email: data.email } : { kind: 'notFound' };
   } catch {
-    return null;
+    return { kind: 'unavailable' };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -106,7 +123,14 @@ export default function LoginPage() {
     // every failure path returns the same generic error (and roughly the same
     // timing), avoiding a username-enumeration oracle.
     const resolved = await resolveLogin(trimmed);
-    const email = resolved ?? `__unknown__${Date.now()}@invalid.strawboss.local`;
+    if (resolved.kind === 'unavailable') {
+      clientLogger.warn('login.resolve unavailable', { kind: resolved.kind });
+      setError(t('login.errors.serverUnavailable'));
+      setLoading(false);
+      return;
+    }
+    const email =
+      resolved.kind === 'ok' ? resolved.email : `__unknown__${Date.now()}@invalid.strawboss.local`;
 
     // Operators/drivers log in with username + 4-digit PIN → pad to satisfy
     // Supabase Auth's min-6-char policy. Admins with email + long password
@@ -119,12 +143,21 @@ export default function LoginPage() {
     });
 
     if (authError) {
+      // Auth unreachable (network / timeout → status 0, AuthRetryableFetchError) or
+      // failing server-side (5xx) is an outage, not a wrong password.
+      const unavailable =
+        authError.status === 0 ||
+        (authError.status ?? 0) >= 500 ||
+        authError.name === 'AuthRetryableFetchError';
       clientLogger.warn('login.signInWithPassword failed', {
         code: authError.code,
         status: authError.status,
         message: authError.message,
+        kind: unavailable ? 'unavailable' : 'invalidCredentials',
       });
-      setError(t('login.errors.invalidCredentials'));
+      setError(
+        t(unavailable ? 'login.errors.serverUnavailable' : 'login.errors.invalidCredentials'),
+      );
       setLoading(false);
       return;
     }

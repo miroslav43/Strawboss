@@ -143,6 +143,7 @@
     "errors": {
       "unknownUser": "Utilizator inexistent. Verifică datele introduse.",
       "invalidCredentials": "Utilizator sau parolă incorectă. Încearcă din nou.",
+      "serverUnavailable": "Serverul nu răspunde momentan. Încearcă din nou peste câteva minute.",
       "noOrganization": "Contul tău nu are o organizație asignată. Contactează administratorul."
     }
   },
