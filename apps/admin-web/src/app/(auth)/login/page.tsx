@@ -143,12 +143,15 @@ export default function LoginPage() {
     });
 
     if (authError) {
-      // Auth unreachable (network / timeout → status 0, AuthRetryableFetchError) or
-      // failing server-side (5xx) is an outage, not a wrong password.
+      // Auth unreachable (network / timeout → status 0, AuthRetryableFetchError),
+      // failing server-side (5xx), or answering with a non-JSON page (an HTML 500 or a
+      // Cloudflare 52x → AuthUnknownError, status undefined) is an outage, not a wrong
+      // password. GoTrue's real "invalid credentials" is a JSON 400.
       const unavailable =
         authError.status === 0 ||
         (authError.status ?? 0) >= 500 ||
-        authError.name === 'AuthRetryableFetchError';
+        authError.name === 'AuthRetryableFetchError' ||
+        authError.name === 'AuthUnknownError';
       clientLogger.warn('login.signInWithPassword failed', {
         code: authError.code,
         status: authError.status,

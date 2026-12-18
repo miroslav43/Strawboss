@@ -173,7 +173,7 @@ Repeating jobs seeded: geofence (5m), alerts (15m), reconciliation (1h), sync-cl
 ```
 
 ### Verify realtime subscriptions
-Check the admin dashboard loads and shows real-time updates. The `RealtimeProvider` subscribes to Supabase channels for `trips`, `task_assignments`, and `alerts`.
+Check the admin dashboard loads and that the "connection lost" banner does not appear: `RealtimeProvider` polls `GET /api/v1/trip-requests/changes` every 30 s (no Supabase Realtime). **Deploy the backend before admin-web** — on an older backend that route falls into `GET /trip-requests/:id` and returns 500, which shows every admin the banner.
 
 ### Verify mobile sync
 Trigger a sync from a mobile device and check:

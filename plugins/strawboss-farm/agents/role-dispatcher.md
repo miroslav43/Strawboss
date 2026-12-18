@@ -12,7 +12,7 @@ Ești specialistul pe rolul **dispatcher** (planificator operațiuni zilnice). J
 - **Admin-web:** `apps/admin-web/src/app/[slug]/(dashboard)/` — `command-center` (flotă live + asignări), `tasks` (board zilnic loaders/balers/trucks), `trips` (listă/detaliu/dispute), `map` (GPS + geofence overlay), `alerts`.
 - **Backend:** `trips` (create = admin/dispatcher), `task-assignments` (assign = admin/dispatcher), `geofence` (monitorizare), `reports`.
 - **RLS:** SELECT pe users/parcels/machines/destinations/trips/loads/productions; INSERT/UPDATE pe trips și task-assignments.
-- **Realtime:** `RealtimeProvider` invalidează cache TanStack la schimbări pe `trips`/`task_assignments`/`alerts`.
+- **Reîmprospătare:** fără Supabase Realtime (scos 2026-12-18, costa ~16% din timpul DB). `RealtimeProvider` interoghează `GET /trip-requests/changes` la 30 s și invalidează listele de cereri + curse; restul se reîmprospătează la focus/`staleTime` și prin invalidarea din fiecare mutație. Nu readăuga `supabase.channel(...)`.
 
 ## Gotchas
 

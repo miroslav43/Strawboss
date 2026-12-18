@@ -39,7 +39,7 @@ Review the current diff (staged + unstaged, or PR diff) against these project-sp
 - [ ] **normalizeList() from shared module**: When consuming list API responses, use `normalizeList<T>()` from `lib/normalize-api-list.ts` -- the backend may return `T[]` or `{ data: T[] }`.
 - [ ] **apiClient from lib/api**: All API calls must use the shared `apiClient` from `@/lib/api`, not raw `fetch`. The client handles JWT injection and base URL.
 - [ ] **TanStack Query hooks**: Data fetching should use hooks from `@strawboss/api` (e.g., `useTrips`, `useTrip`) with the `queryKeys` factory for cache key consistency.
-- [ ] **RealtimeProvider context**: Dashboard pages render inside `RealtimeProvider` (from layout.tsx). Verify new realtime subscriptions use the existing pattern.
+- [ ] **No Supabase Realtime**: admin-web must not add `supabase.channel(...)` / `postgres_changes` subscriptions (removed 2026-12-18 — WAL decoding cost ~16% of DB time). Fresh data comes from mutation `onSuccess` invalidation, focus/`staleTime`, and the 30 s `/trip-requests/changes` poll in `RealtimeProvider`.
 
 ## Mobile checklist (`apps/mobile/`)
 

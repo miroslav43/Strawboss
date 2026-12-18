@@ -135,14 +135,13 @@ The cascade closes itself on a document `mousedown` outside-click. Any button th
 - `TopBar` -- Top bar with user menu, locale switcher, notifications.
 - `ProfileLocaleHydration` -- Hydrates locale from user profile on mount.
 
-### Realtime
+### Refresh (no Supabase Realtime)
 
-`RealtimeProvider` in `@/lib/realtime.tsx` subscribes to Supabase Realtime channels:
-- Tables: `trips` (also invalidates `tripRequests.all` — an aux row's stage joins the live trip), `trip_requests`, `task_assignments`, `alerts`, `parcel_daily_status`, `delivery_destinations`, `geofence_events`.
-- On any postgres change event, it invalidates the matching TanStack Query cache key.
-- No polling needed -- data refreshes automatically.
+Admin-web does **not** use Supabase Realtime (removed 2026-12-18): the `postgres_changes` channel made Supabase decode the whole WAL (~16% of DB time) on a small DB host, and only `trip_requests` was ever in the publication. **Never add `supabase.channel(...)` subscriptions back.**
 
-**Exception — super-admin fleet pages:** The `super_admin` role fails the standard RLS path for device tables, so Supabase Realtime is not used there. The fleet pages use TanStack Query `refetchInterval` polling instead:
+`RealtimeProvider` in `@/lib/realtime.tsx` (rendered by the dashboard layout with `pollChanges` = admin/dispatcher) polls `GET /api/v1/trip-requests/changes` every 30 s while the tab is visible and invalidates `queryKeys.tripRequests.all` + `queryKeys.trips.all` when the returned fingerprint changes. Everything else refreshes on window focus / the 60 s `staleTime`, and through each mutation's own `onSuccess` invalidation — so a mutation must invalidate every key whose data it changes. `useRealtimeStatus()` reports whether that poll reaches the server (banner + map live pill).
+
+**Super-admin fleet pages** poll with TanStack Query `refetchInterval`:
 - `useDevices` — every 20 s (device list)
 - `useDeviceOtaStatus` — every 8 s (OTA timeline on the device detail page)
 - Log viewer — manual refresh only (button triggers `refetch()`)
@@ -184,7 +183,7 @@ The app-online dot (green/grey) and the Tailscale dot are separate controls and 
 - **Two independent, server-scoped queries — never merge fleet + aux into one fetch or one column set.** Opposite goods-flow direction, disjoint status vocabularies, different lifecycles. Keep each ledger's own status/stage `<select>` (the fleet `TripStatus` select must never include `in_transit`-style values reachable only by fleet trips, and the aux stage select must exclude `pending` — that belongs only to the intake-card strip).
 - **`useIsDispatcher()`** returns `{ isDispatcher, isLoading }` — always branch on `isLoading` before `isDispatcher` so a role check in flight doesn't render as "not a dispatcher" (that would make an admin briefly see no aux ledger, indistinguishable from "nothing to confirm").
 - **Un-plan vs. cancel**: deleting an aux trip (`useDeleteTrip`) does not delete the request — it un-plans it (soft-delete trip + its truck task, clear `trip_requests.trip_id`) and the row falls back to `unplanned`. `useDeleteTrip` only invalidates `trips.*`; you must also invalidate `queryKeys.tripRequests.all` (and `taskAssignments.all`) on success. Cancelling a request with no live trip yet uses `CancelRequestModal` instead. Never add a raw delete action to an aux row.
-- **Realtime**: `trip_requests` is a listened table in `src/lib/realtime.tsx`; the `trips` handler also invalidates `queryKeys.tripRequests.all` because an aux row's stage is derived from its joined trip. If you add a new table whose change should refresh the aux ledger, invalidate `tripRequests.all` there too rather than relying on the 60s `staleTime` window-focus refetch alone.
+- **Refresh**: there is no Realtime. The aux ledger refreshes via the 30 s `/trip-requests/changes` poll (its fingerprint covers `trip_requests` and aux `trips`), focus/`staleTime`, and mutation invalidation. A mutation that changes an aux row's stage (trip, task, request) must invalidate `queryKeys.tripRequests.all` in its `onSuccess`.
 - **Force-status load fields**: `TripDetail.tsx`'s force-status control requires `ForceStatusLoadFields` (parcel-or-depot source + positive integer bale count) whenever the target status implies cargo is on the truck and no load is recorded yet — do not let force-status write a bare status change again; it produces a phantom trip with no stock movement.
 
 ### Trip Requests / transporter — document upload modals (`AvizUploadModal`, `CmrUploadModal`)
