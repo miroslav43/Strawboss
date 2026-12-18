@@ -20,6 +20,7 @@ import {
   QUEUE_PRESENCE_DEADMAN,
   QUEUE_GPS_RETENTION,
   QUEUE_STALE_PLAN_SWEEP,
+  QUEUE_DB_HOST_WATCHDOG,
   DEFAULT_JOB_OPTIONS,
   RETRYING_JOB_OPTIONS,
 } from './queues';
@@ -63,6 +64,7 @@ const RETRYING_QUEUE_OPTIONS = { ...DEFAULT_JOB_OPTIONS, ...RETRYING_JOB_OPTIONS
       { name: QUEUE_PRESENCE_DEADMAN },
       { name: QUEUE_GPS_RETENTION },
       { name: QUEUE_STALE_PLAN_SWEEP },
+      { name: QUEUE_DB_HOST_WATCHDOG },
     ),
   ],
   providers: [JobSchedulerService, JobMonitorService],

@@ -25,6 +25,8 @@ export const QUEUE_GPS_RETENTION = 'gps-retention';
 // passed and that were never started (00:15 Europe/Bucharest), so an abandoned
 // plan stops re-appearing on the driver's/loader's phone.
 export const QUEUE_STALE_PLAN_SWEEP = 'stale-plan-sweep';
+/** Every 5 min: Supabase DB-host memory/swap/ping check (ops/db-host-watchdog.processor.ts). */
+export const QUEUE_DB_HOST_WATCHDOG = 'db-host-watchdog';
 
 // ─── Job options shared by every queue ─────────────────────────────────────────
 

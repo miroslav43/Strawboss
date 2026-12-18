@@ -37,6 +37,11 @@ export const envSchema = z.object({
   //                                     startup parameters. Unset = nothing sent. Verify the
   //                                     Supabase pooler accepts them before enabling.
   //   HTTP_REQUEST_TIMEOUT_MS (55000)   Node server.requestTimeout; 0 disables.
+  //   DB_WATCHDOG_ENABLED               'true' runs the 5-min Supabase DB-host watchdog
+  //                                     (ops/db-host-watchdog.processor.ts). Set in
+  //                                     docker-stack.yml only — dev shares .env and the DB.
+  //   OPS_ALERT_EMAIL                   comma-separated recipients of the watchdog's alert
+  //                                     email (needs RESEND_API_KEY + RESEND_FROM).
   //   HTTP_KEEPALIVE_TIMEOUT_MS (72000) idle keep-alive socket timeout.
   //   RATE_LIMIT_DISABLED ('true')      turns the Redis throttle (common/rate-limit) off.
   //   HEALTH_AUTH_PROBE ('on')          'off' disables the loopback auth probe of /health/live.

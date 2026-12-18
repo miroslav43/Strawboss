@@ -51,6 +51,13 @@ services:
       # emails are marked `failed` ("RESEND not configured") in /messages.
       - RESEND_API_KEY=${RESEND_API_KEY}
       - RESEND_FROM=${RESEND_FROM}
+      # DB-host watchdog (Supabase memory/swap/ping every 5 min, see
+      # backend/service/src/ops/db-host-watchdog.processor.ts). Enabled HERE only — dev
+      # shares .env and the production DB, so enabling it in .env would double the alerts.
+      # OPS_ALERT_EMAIL (in .env, comma-separated) receives the alert emails via Resend;
+      # unset = alerts only in logs/web/error + warn.
+      - DB_WATCHDOG_ENABLED=${DB_WATCHDOG_ENABLED:-true}
+      - OPS_ALERT_EMAIL=${OPS_ALERT_EMAIL:-}
       # Optional raster logo URL for the confirmation email header (see .env.example).
       - EMAIL_LOGO_URL=${EMAIL_LOGO_URL}
       # FCM sender credential for OTA-accel + presence dead-man wake pushes. The

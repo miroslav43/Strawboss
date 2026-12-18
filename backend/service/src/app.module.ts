@@ -52,6 +52,7 @@ import { FleetModule } from './fleet/fleet.module';
 import { BeneficiariesModule } from './beneficiaries/beneficiaries.module';
 import { TransporterModule } from './transporter/transporter.module';
 import { MeteoModule } from './meteo/meteo.module';
+import { OpsModule } from './ops/ops.module';
 
 // Dev-only mock simulator endpoints — gated behind NODE_ENV so production
 // stays clean. STRAWBOSS_ENABLE_DEV=1 forces them on (e.g. for staging
@@ -112,6 +113,7 @@ const devModules =
     BeneficiariesModule,
     TransporterModule,
     MeteoModule,
+    OpsModule,
     ...devModules,
   ],
   providers: [

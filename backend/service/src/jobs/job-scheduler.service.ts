@@ -13,6 +13,7 @@ import {
   QUEUE_PRESENCE_DEADMAN,
   QUEUE_GPS_RETENTION,
   QUEUE_STALE_PLAN_SWEEP,
+  QUEUE_DB_HOST_WATCHDOG,
 } from './queues';
 import { PRESENCE_DEADMAN_RUN_MS } from '@strawboss/types';
 
@@ -32,6 +33,7 @@ export class JobSchedulerService implements OnModuleInit {
     @InjectQueue(QUEUE_PRESENCE_DEADMAN) private readonly presenceDeadmanQueue: Queue,
     @InjectQueue(QUEUE_GPS_RETENTION) private readonly gpsRetentionQueue: Queue,
     @InjectQueue(QUEUE_STALE_PLAN_SWEEP) private readonly stalePlanSweepQueue: Queue,
+    @InjectQueue(QUEUE_DB_HOST_WATCHDOG) private readonly dbHostWatchdogQueue: Queue,
     @Inject(WINSTON_MODULE_PROVIDER) private readonly winston: Logger,
   ) {}
 
@@ -109,8 +111,16 @@ export class JobSchedulerService implements OnModuleInit {
       { name: 'sweep', data: {} },
     );
 
+    // DB-host watchdog — Supabase host memory/swap + SELECT 1 ping, every 5 min. The
+    // processor is a no-op unless DB_WATCHDOG_ENABLED=true (set only in docker-stack.yml).
+    await this.dbHostWatchdogQueue.upsertJobScheduler(
+      'db-host-watchdog-repeat',
+      { every: 5 * 60_000 },
+      { name: 'check', data: {} },
+    );
+
     this.winston.info(
-      'Repeating jobs seeded: geofence (2m + event-driven), alerts (15m), reconciliation (1h), sync-cleanup (daily 02:00), truck-idle (5m), pin-regen (daily 02:00), presence-deadman (2m), gps-retention (daily 02:30), stale-plan-sweep (daily 00:15)',
+      'Repeating jobs seeded: geofence (2m + event-driven), alerts (15m), reconciliation (1h), sync-cleanup (daily 02:00), truck-idle (5m), pin-regen (daily 02:00), presence-deadman (2m), gps-retention (daily 02:30), stale-plan-sweep (daily 00:15), db-host-watchdog (5m)',
       {
         context: 'JobSchedulerService',
       },
