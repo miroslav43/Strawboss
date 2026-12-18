@@ -15,7 +15,8 @@ import {
 import type { FastifyRequest } from 'fastify';
 import { AdminUsersService, CreateUserDto, UpdateUserDto } from './admin-users.service';
 import { Roles } from '../auth/roles.guard';
-import { Public } from '../auth/auth.guard';
+import { Public, authUnavailable } from '../auth/auth.guard';
+import { DeadlineExceededError, withDeadline } from '../auth/jwks-fetch';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { RequestUser } from '../auth/auth.guard';
 import { UserRole } from '@strawboss/types';
@@ -129,6 +130,9 @@ export class AdminUsersController {
   }
 }
 
+/** Upper bound on POST /auth/resolve; the admin login page gives up at 10 s. */
+const AUTH_RESOLVE_DEADLINE_MS = 8_000;
+
 /**
  * Public endpoint — no auth guard — used by login pages to resolve
  * a username to an email so Supabase signInWithPassword can be called.
@@ -149,7 +153,19 @@ export class AuthResolveController {
     if (!body.login || typeof body.login !== 'string') {
       throw new BadRequestException('login field is required');
     }
-    const email = await this.adminUsersService.resolveLogin(body.login.trim());
+    let email: string;
+    try {
+      email = await withDeadline(
+        this.adminUsersService.resolveLogin(body.login.trim()),
+        AUTH_RESOLVE_DEADLINE_MS,
+        'auth.resolve',
+      );
+    } catch (err) {
+      // A stalled DB must read as "server unavailable" (503), not hang until nginx
+      // gives up at 60 s and the login page shows "wrong password" (14/15/18 Dec 2026).
+      if (err instanceof DeadlineExceededError) throw authUnavailable();
+      throw err;
+    }
     return { email };
   }
 }

@@ -73,8 +73,16 @@ export class DrizzleProvider implements OnModuleInit {
     // trips.service.ts, so it needs a refactor first — not a drop-in switch.)
     const client = postgres(connectionString, {
       max: 4,
-      // Seconds an idle connection is kept before being closed.
-      idle_timeout: 20,
+      // Seconds an idle connection is kept before being closed. Was 20: between
+      // requests the pool emptied and every burst reconnected — ~2,500
+      // reconnects/day, each costing a pooler auth lookup (pgbouncer.get_auth),
+      // a DISCARD ALL and postgres.js's pg_type fetch on a fresh backend
+      // (1.36M / 906k / 666k calls since 2026-03 in pg_stat_statements). On the
+      // small Supabase host that churn is memory and CPU it cannot spare (see
+      // the 14/15/18 Dec 2026 outages). 10 min keeps a warm pool without raising
+      // the ceiling: max is still 4 per replica, so the session-pooler budget
+      // above is unchanged, and max_lifetime below still recycles connections.
+      idle_timeout: 600,
       // Seconds to wait for a connection to be established. A pooler under a
       // connect storm answers slowly or not at all; without this bound a request
       // waits as long as the OS gives it.

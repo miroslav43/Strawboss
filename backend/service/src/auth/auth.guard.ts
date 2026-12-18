@@ -110,7 +110,7 @@ export interface RequestUser {
 }
 
 /** The 503 every "could not authenticate because WE could not look something up" path returns. */
-function authUnavailable(): ServiceUnavailableException {
+export function authUnavailable(): ServiceUnavailableException {
   return new ServiceUnavailableException({
     error: 'Service Unavailable',
     message: 'Autentificare temporar indisponibilă',
