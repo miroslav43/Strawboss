@@ -102,16 +102,23 @@ test('critical on very low memory', () => {
 
 test('critical on swap thrash', () => {
   const prev = sample({ tsMs: 0, swapInPagesTotal: 100_000 });
-  const curr = sample({ tsMs: 300_000, swapInPagesTotal: 145_000 });
+  const curr = sample({ tsMs: 300_000, swapInPagesTotal: 190_000 });
   const v = d.evaluateDbHost(curr, prev, 15);
-  assert.equal(v.swapInPagesPerSec, 150);
+  assert.equal(v.swapInPagesPerSec, 300);
   assert.equal(v.level, 'critical');
 });
 
 test('warn on moderate swap-in', () => {
   const prev = sample({ tsMs: 0, swapInPagesTotal: 0 });
-  const curr = sample({ tsMs: 300_000, swapInPagesTotal: 9_000 }); // 30 pages/s
+  const curr = sample({ tsMs: 300_000, swapInPagesTotal: 18_000 }); // 60 pages/s
   assert.equal(d.evaluateDbHost(curr, prev, 15).level, 'warn');
+});
+
+test('healthy Micro baseline swap-in (~12-35 pages/s) is ok', () => {
+  // Measured 2026-12-18 on the healthy Micro: 12.2 pages/s average, 35 right after boot.
+  const prev = sample({ tsMs: 0, swapInPagesTotal: 45_036 });
+  const curr = sample({ tsMs: 300_000, swapInPagesTotal: 45_036 + 35 * 300 });
+  assert.equal(d.evaluateDbHost(curr, prev, 15).level, 'ok');
 });
 
 test('warn on commit ratio', () => {
@@ -157,46 +164,100 @@ test('default thresholds are the decided values', () => {
   assert.deepEqual(d.DEFAULT_DB_HOST_THRESHOLDS, {
     memAvailableWarnBytes: 150 * MiB,
     memAvailableCriticalBytes: 80 * MiB,
-    swapInWarnPagesPerSec: 20,
-    swapInCriticalPagesPerSec: 100,
+    swapInWarnPagesPerSec: 50,
+    swapInCriticalPagesPerSec: 250,
     commitRatioWarn: 0.95,
     pingWarnMs: 2000,
   });
 });
 
-// ── shouldNotify ───────────────────────────────────────────────────────────
+// ── stepNotify (hysteresis) ────────────────────────────────────────────────
 
 const H = 3_600_000;
+const MIN5 = 300_000;
 
-test('shouldNotify: escalation notifies', () => {
-  assert.equal(d.shouldNotify(null, 'warn', 0), true);
-  assert.equal(d.shouldNotify({ level: 'ok', lastNotifiedMs: 0 }, 'critical', 10), true);
-  assert.equal(d.shouldNotify({ level: 'warn', lastNotifiedMs: 0 }, 'critical', 10), true);
+/** Feed a sequence of observed levels 5 min apart; return each step's notify flag + final state. */
+function run(levels, start = null, opts) {
+  let state = start;
+  const notified = [];
+  levels.forEach((lvl, i) => {
+    const r = d.stepNotify(state, lvl, i * MIN5, opts);
+    notified.push(r.notify);
+    state = r.state;
+  });
+  return { notified, state };
+}
+
+test('stepNotify: a single alarm sample does not notify', () => {
+  const { notified, state } = run(['warn']);
+  assert.deepEqual(notified, [false]);
+  assert.equal(state.level, 'ok');
 });
 
-test('shouldNotify: same level within repeat window is silent', () => {
-  assert.equal(d.shouldNotify({ level: 'warn', lastNotifiedMs: 0 }, 'warn', H - 1), false);
+test('stepNotify: two consecutive alarm samples notify once', () => {
+  const { notified, state } = run(['warn', 'warn', 'warn']);
+  assert.deepEqual(notified, [false, true, false]);
+  assert.equal(state.level, 'warn');
 });
 
-test('shouldNotify: same level after repeat window re-notifies', () => {
-  assert.equal(d.shouldNotify({ level: 'critical', lastNotifiedMs: 0 }, 'critical', H), true);
+test('stepNotify: flapping ok/warn never notifies', () => {
+  const { notified, state } = run(['warn', 'ok', 'warn', 'ok', 'critical', 'ok']);
+  assert.deepEqual(notified, [false, false, false, false, false, false]);
+  assert.equal(state.level, 'ok');
 });
 
-test('shouldNotify: recovery to ok notifies', () => {
-  assert.equal(d.shouldNotify({ level: 'critical', lastNotifiedMs: 0 }, 'ok', 5), true);
-  assert.equal(d.shouldNotify({ level: 'warn', lastNotifiedMs: 0 }, 'ok', 5), true);
+test('stepNotify: warn then critical confirms at the latest level', () => {
+  const { notified, state } = run(['warn', 'critical']);
+  assert.deepEqual(notified, [false, true]);
+  assert.equal(state.level, 'critical');
 });
 
-test('shouldNotify: unknown never notifies', () => {
-  assert.equal(d.shouldNotify(null, 'unknown', 0), false);
-  assert.equal(d.shouldNotify({ level: 'critical', lastNotifiedMs: 0 }, 'unknown', 10 * H), false);
+test('stepNotify: confirmed warn escalating to critical notifies at once', () => {
+  const { notified, state } = run(['warn', 'warn', 'critical']);
+  assert.deepEqual(notified, [false, true, true]);
+  assert.equal(state.level, 'critical');
 });
 
-test('shouldNotify: first-ever ok and ok→ok are silent', () => {
-  assert.equal(d.shouldNotify(null, 'ok', 0), false);
-  assert.equal(d.shouldNotify({ level: 'ok', lastNotifiedMs: 0 }, 'ok', 10 * H), false);
+test('stepNotify: confirmed critical easing to warn is silent', () => {
+  const { notified, state } = run(['critical', 'critical', 'warn']);
+  assert.deepEqual(notified, [false, true, false]);
+  assert.equal(state.level, 'warn');
 });
 
-test('shouldNotify: custom repeat window', () => {
-  assert.equal(d.shouldNotify({ level: 'warn', lastNotifiedMs: 0 }, 'warn', 60_000, 60_000), true);
+test('stepNotify: recovery needs two ok samples', () => {
+  const { notified, state } = run(['critical', 'critical', 'ok', 'ok', 'ok']);
+  assert.deepEqual(notified, [false, true, false, true, false]);
+  assert.equal(state.level, 'ok');
+});
+
+test('stepNotify: an alarm sample interrupts a pending recovery', () => {
+  const { notified, state } = run(['warn', 'warn', 'ok', 'warn', 'ok']);
+  assert.deepEqual(notified, [false, true, false, false, false]);
+  assert.equal(state.level, 'warn');
+});
+
+test('stepNotify: a standing alarm repeats after repeatMs', () => {
+  const start = { level: 'critical', lastNotifiedMs: 0 };
+  assert.equal(d.stepNotify(start, 'critical', H - 1).notify, false);
+  const r = d.stepNotify(start, 'critical', H);
+  assert.equal(r.notify, true);
+  assert.equal(r.state.lastNotifiedMs, H);
+});
+
+test('stepNotify: unknown never notifies and leaves the state alone', () => {
+  const start = { level: 'critical', lastNotifiedMs: 0, pendingCount: 1 };
+  const r = d.stepNotify(start, 'unknown', 10 * H);
+  assert.equal(r.notify, false);
+  assert.deepEqual(r.state, start);
+  assert.equal(d.stepNotify(null, 'unknown', 0).notify, false);
+});
+
+test('stepNotify: first-ever ok and ok→ok are silent', () => {
+  const { notified } = run(['ok', 'ok', 'ok']);
+  assert.deepEqual(notified, [false, false, false]);
+});
+
+test('stepNotify: confirmSamples option', () => {
+  const { notified } = run(['warn', 'warn', 'warn'], null, { confirmSamples: 3 });
+  assert.deepEqual(notified, [false, false, true]);
 });

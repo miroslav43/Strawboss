@@ -43,8 +43,10 @@ const MiB = 1024 * 1024;
 export const DEFAULT_DB_HOST_THRESHOLDS: DbHostThresholds = {
   memAvailableWarnBytes: 150 * MiB,
   memAvailableCriticalBytes: 80 * MiB,
-  swapInWarnPagesPerSec: 20,
-  swapInCriticalPagesPerSec: 100,
+  // A healthy Micro swaps in ~12 pages/s on average (35 right after boot, measured
+  // 2026-12-18); the Nano that failed averaged ~130 since boot and far more in outages.
+  swapInWarnPagesPerSec: 50,
+  swapInCriticalPagesPerSec: 250,
   commitRatioWarn: 0.95,
   pingWarnMs: 2000,
 };
@@ -156,26 +158,58 @@ export function evaluateDbHost(
 }
 
 export interface DbHostNotifyState {
-  /** Last level a notification was sent for. */
+  /** Confirmed level — the last one notified (or `ok` before anything happened). */
   level: DbHostLevel;
   lastNotifiedMs: number;
+  /** Consecutive samples on the other side of ok/alarm, waiting to be confirmed. */
+  pendingCount?: number;
 }
 
-const isAlarm = (l: DbHostLevel | undefined): boolean => l === 'warn' || l === 'critical';
+export interface DbHostNotifyOptions {
+  /** Consecutive samples needed to enter or leave the alarm state (default 2 = 10 min). */
+  confirmSamples?: number;
+  /** Repeat a standing warn/critical this often (default 1 h). */
+  repeatMs?: number;
+}
+
+const isAlarm = (l: DbHostLevel): boolean => l === 'warn' || l === 'critical';
 
 /**
- * Notify on every change into warn/critical, on recovery to ok, and repeat a standing
- * warn/critical every `repeatMs`. `unknown` never notifies (the caller logs it instead),
- * and a first-ever `ok` is not news.
+ * Hysteresis for notifications. Entering the alarm state (warn/critical) and leaving it
+ * (back to ok) each need `confirmSamples` consecutive samples, so a host hovering on a
+ * threshold does not send a "problem / recovered" email pair every few minutes, and one
+ * slow ping is not an incident. Once in alarm: warn→critical notifies at once,
+ * critical→warn updates silently, and a standing alarm repeats every `repeatMs`.
+ * `unknown` (metrics unavailable) never notifies and leaves the state untouched.
  */
-export function shouldNotify(
+export function stepNotify(
   prev: DbHostNotifyState | null,
-  next: DbHostLevel,
+  observed: DbHostLevel,
   nowMs: number,
-  repeatMs = 3_600_000,
-): boolean {
-  if (next === 'unknown') return false;
-  if (next === 'ok') return isAlarm(prev?.level);
-  if (!prev || prev.level !== next) return true;
-  return nowMs - prev.lastNotifiedMs >= repeatMs;
+  opts: DbHostNotifyOptions = {},
+): { notify: boolean; state: DbHostNotifyState } {
+  const confirmSamples = opts.confirmSamples ?? 2;
+  const repeatMs = opts.repeatMs ?? 3_600_000;
+  const state: DbHostNotifyState = prev ?? { level: 'ok', lastNotifiedMs: 0 };
+  if (observed === 'unknown') return { notify: false, state };
+
+  const confirmed = state.level === 'unknown' ? 'ok' : state.level;
+  if (isAlarm(observed) === isAlarm(confirmed)) {
+    // Same side of the fence: any pending flip is cancelled.
+    if (!isAlarm(observed))
+      return { notify: false, state: { ...state, level: 'ok', pendingCount: 0 } };
+    if (observed === 'critical' && confirmed === 'warn') {
+      return { notify: true, state: { level: observed, lastNotifiedMs: nowMs, pendingCount: 0 } };
+    }
+    if (nowMs - state.lastNotifiedMs >= repeatMs) {
+      return { notify: true, state: { level: observed, lastNotifiedMs: nowMs, pendingCount: 0 } };
+    }
+    return { notify: false, state: { ...state, level: observed, pendingCount: 0 } };
+  }
+
+  const pendingCount = (state.pendingCount ?? 0) + 1;
+  if (pendingCount < confirmSamples) {
+    return { notify: false, state: { ...state, pendingCount } };
+  }
+  return { notify: true, state: { level: observed, lastNotifiedMs: nowMs, pendingCount: 0 } };
 }

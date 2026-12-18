@@ -9,7 +9,7 @@ import { sql } from 'drizzle-orm';
 import {
   evaluateDbHost,
   parseNodeMetrics,
-  shouldNotify,
+  stepNotify,
   type DbHostLevel,
   type DbHostNotifyState,
   type DbHostSample,
@@ -25,9 +25,11 @@ import { postResendEmail } from '../messaging/resend-client';
 const PREV_SAMPLE_KEY = 'strawboss:ops:dbhost:prev';
 const NOTIFY_STATE_KEY = 'strawboss:ops:dbhost:notify';
 const UNKNOWN_LOGGED_KEY = 'strawboss:ops:dbhost:unknown_logged';
+const NO_CHANNEL_LOGGED_KEY = 'strawboss:ops:dbhost:no_channel_logged';
 const PREV_SAMPLE_TTL_S = 3600;
 const NOTIFY_STATE_TTL_S = 7 * 24 * 3600;
 const UNKNOWN_LOG_EVERY_S = 3600;
+const NO_CHANNEL_LOG_EVERY_S = 24 * 3600;
 const METRICS_TIMEOUT_MS = 10_000;
 const PING_TIMEOUT_MS = 5_000;
 
@@ -47,7 +49,8 @@ const LEVEL_RO: Record<DbHostLevel, string> = {
  * stalled and every login failed, and we learned it from users. Every 5 minutes this job
  * reads Supabase's privileged metrics endpoint (node_exporter memory/swap fields) and
  * times a `SELECT 1` through the app's own pool (so a saturated pool shows up as a slow
- * ping), then lets `evaluateDbHost` / `shouldNotify` (@strawboss/domain) decide.
+ * ping), then lets `evaluateDbHost` / `stepNotify` (@strawboss/domain) decide — an alarm or a
+ * recovery must hold for two consecutive runs (10 min) before anyone is notified.
  *
  * It deliberately writes nothing to Postgres: when the DB is the thing failing, an alert
  * stored there is the alert nobody sees. State lives in Redis, the notification goes to
@@ -83,12 +86,24 @@ export class DbHostWatchdogProcessor extends WorkerHost {
 
   private async check(): Promise<void> {
     const now = Date.now();
+    await this.warnIfNoChannel();
     const [sample, dbPingMs] = await Promise.all([this.readMetrics(now), this.ping()]);
     const prev = await this.readJson<DbHostSample>(PREV_SAMPLE_KEY);
     const verdict = evaluateDbHost(sample, prev, dbPingMs);
     if (sample) {
       await this.redis.set(PREV_SAMPLE_KEY, JSON.stringify(sample), 'EX', PREV_SAMPLE_TTL_S);
     }
+
+    const details = {
+      context: 'DbHostWatchdog',
+      level: verdict.level,
+      reasons: verdict.reasons,
+      memAvailableMiB: sample ? Math.round(sample.memAvailableBytes / MiB) : null,
+      swapInPagesPerSec: verdict.swapInPagesPerSec,
+      dbPingMs,
+    };
+    // Every verdict, so the thresholds can be tuned from logs/web/debug.
+    this.winston.debug('DB host verdict', details);
 
     if (verdict.level === 'unknown') {
       // The metrics endpoint (not the DB) is the problem: say so once an hour, no email.
@@ -102,24 +117,47 @@ export class DbHostWatchdogProcessor extends WorkerHost {
       return;
     }
 
-    const state = await this.readJson<DbHostNotifyState>(NOTIFY_STATE_KEY);
-    if (!shouldNotify(state, verdict.level, now)) return;
+    const prevState = await this.readJson<DbHostNotifyState>(NOTIFY_STATE_KEY);
+    const { notify, state } = stepNotify(prevState, verdict.level, now);
+    await this.redis.set(NOTIFY_STATE_KEY, JSON.stringify(state), 'EX', NOTIFY_STATE_TTL_S);
+    if (!notify) return;
 
-    const details = {
-      context: 'DbHostWatchdog',
-      level: verdict.level,
-      reasons: verdict.reasons,
-      memAvailableMiB: sample ? Math.round(sample.memAvailableBytes / MiB) : null,
-      swapInPagesPerSec: verdict.swapInPagesPerSec,
-      dbPingMs,
-    };
     if (verdict.level === 'critical') this.winston.error('DB host CRITICAL', details);
     else if (verdict.level === 'warn') this.winston.warn('DB host degraded', details);
     else this.winston.info('DB host recovered', details);
 
     await this.email(verdict, sample, dbPingMs);
-    const next: DbHostNotifyState = { level: verdict.level, lastNotifiedMs: now };
-    await this.redis.set(NOTIFY_STATE_KEY, JSON.stringify(next), 'EX', NOTIFY_STATE_TTL_S);
+  }
+
+  /** Once a day: an enabled watchdog with nowhere to send alerts is only half on. */
+  private async warnIfNoChannel(): Promise<void> {
+    if (this.recipients().length > 0 && this.resendConfigured()) return;
+    const first = await this.redis.set(
+      NO_CHANNEL_LOGGED_KEY,
+      '1',
+      'EX',
+      NO_CHANNEL_LOG_EVERY_S,
+      'NX',
+    );
+    if (first === 'OK') {
+      this.winston.warn(
+        'DB host watchdog: no alert email configured (OPS_ALERT_EMAIL + RESEND_API_KEY + RESEND_FROM) — alerts go to the logs only',
+        { context: 'DbHostWatchdog' },
+      );
+    }
+  }
+
+  private recipients(): string[] {
+    return (this.config.get<string>('OPS_ALERT_EMAIL') ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  private resendConfigured(): boolean {
+    return Boolean(
+      this.config.get<string>('RESEND_API_KEY') && this.config.get<string>('RESEND_FROM'),
+    );
   }
 
   /** Host memory sample, or null when the endpoint is unreachable / unparseable. */
@@ -173,10 +211,7 @@ export class DbHostWatchdogProcessor extends WorkerHost {
     sample: DbHostSample | null,
     dbPingMs: number | null,
   ): Promise<void> {
-    const to = (this.config.get<string>('OPS_ALERT_EMAIL') ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const to = this.recipients();
     const apiKey = this.config.get<string>('RESEND_API_KEY');
     const from = this.config.get<string>('RESEND_FROM');
     if (to.length === 0 || !apiKey || !from) return;
