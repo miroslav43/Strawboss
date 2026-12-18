@@ -101,6 +101,15 @@ export class JobSchedulerService implements OnModuleInit {
       { name: 'cleanup', data: {} },
     );
 
+    // Weekly REINDEX CONCURRENTLY of machine_location_events, Sunday 02:35 — same clock
+    // as the retention run above and the same queue (concurrency 1), so it runs right
+    // after the nightly deletes and rebuilds the indexes they left bloated.
+    await this.gpsRetentionQueue.upsertJobScheduler(
+      'gps-reindex-weekly',
+      { pattern: '35 2 * * 0' },
+      { name: 'reindex', data: {} },
+    );
+
     // Stale-plan sweep — auto-cancel own-fleet planned trips whose planned day
     // has passed and that were never started. 00:15 Europe/Bucharest so the
     // previous operational day's un-started plans are gone by morning (they
@@ -120,7 +129,7 @@ export class JobSchedulerService implements OnModuleInit {
     );
 
     this.winston.info(
-      'Repeating jobs seeded: geofence (2m + event-driven), alerts (15m), reconciliation (1h), sync-cleanup (daily 02:00), truck-idle (5m), pin-regen (daily 02:00), presence-deadman (2m), gps-retention (daily 02:30), stale-plan-sweep (daily 00:15), db-host-watchdog (5m)',
+      'Repeating jobs seeded: geofence (2m + event-driven), alerts (15m), reconciliation (1h), sync-cleanup (daily 02:00), truck-idle (5m), pin-regen (daily 02:00), presence-deadman (2m), gps-retention (daily 02:30), gps-reindex (Sun 02:35), stale-plan-sweep (daily 00:15), db-host-watchdog (5m)',
       {
         context: 'JobSchedulerService',
       },

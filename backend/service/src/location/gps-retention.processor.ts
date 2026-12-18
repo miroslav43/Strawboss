@@ -46,7 +46,12 @@ export class GpsRetentionProcessor extends WorkerHost {
     super();
   }
 
-  async process(_job: Job): Promise<void> {
+  async process(job: Job): Promise<void> {
+    if (job.name === 'reindex') {
+      await this.reindex();
+      return;
+    }
+
     this.winston.info('GPS retention: starting cleanup of machine_location_events', {
       context: 'GpsRetentionProcessor',
     });
@@ -151,5 +156,102 @@ export class GpsRetentionProcessor extends WorkerHost {
     }
 
     return { deleted, capHit };
+  }
+
+  /**
+   * Weekly rebuild of the GPS table's indexes (job name 'reindex', Sunday right after
+   * the retention run — same queue, concurrency 1, so it waits for the deletes).
+   *
+   * WHY: the table churns (inserts all day, retention deletes nightly) and B-trees do not
+   * shrink: in Dec 2026 it held 103 MB of indexes for a 7 MB heap, memory the small
+   * Supabase host kept paging in. REINDEX CONCURRENTLY rebuilds them without blocking
+   * GPS inserts.
+   *
+   * One index per statement (not REINDEX TABLE) so each stays well under the server's
+   * statement_timeout and a failure costs one index, not all. A failed CONCURRENTLY run
+   * leaves an invalid `*_ccnew` / `*_ccold` copy that is still maintained on every
+   * insert, so those are dropped before and after. Each statement is its own
+   * autocommit `execute` — CONCURRENTLY cannot run inside a transaction.
+   */
+  private async reindex(): Promise<void> {
+    const db = this.drizzleProvider.db;
+    const beforeMiB = await this.tableSizeMiB();
+    const droppedBefore = await this.dropReindexLeftovers();
+
+    const indexes = (await db.execute(sql`
+      SELECT c.relname AS name
+      FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE i.indrelid = 'public.machine_location_events'::regclass AND i.indisvalid
+      ORDER BY c.relname
+    `)) as unknown as { name: string }[];
+
+    const failed: string[] = [];
+    for (const { name } of indexes) {
+      try {
+        await db.execute(
+          sql`REINDEX INDEX CONCURRENTLY ${sql.identifier('public')}.${sql.identifier(name)}`,
+        );
+      } catch (err) {
+        failed.push(name);
+        this.winston.warn('GPS reindex: index failed', {
+          context: 'GpsRetentionProcessor',
+          index: name,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    const droppedAfter = failed.length > 0 ? await this.dropReindexLeftovers() : [];
+
+    this.winston.log('flow', 'GPS reindex completed', {
+      context: 'GpsRetentionProcessor',
+      beforeMiB,
+      afterMiB: await this.tableSizeMiB(),
+      indexes: indexes.length,
+      failed,
+      droppedLeftovers: [...droppedBefore, ...droppedAfter],
+    });
+  }
+
+  /**
+   * Drop invalid indexes left by an interrupted REINDEX CONCURRENTLY. Only the
+   * `_ccnew` / `_ccold` names it generates — any other invalid index may be a CREATE
+   * INDEX CONCURRENTLY still running in a migration, and is not ours to drop.
+   */
+  private async dropReindexLeftovers(): Promise<string[]> {
+    const db = this.drizzleProvider.db;
+    const leftovers = (await db.execute(sql`
+      SELECT c.relname AS name
+      FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE i.indrelid = 'public.machine_location_events'::regclass
+        AND NOT i.indisvalid
+        AND c.relname ~ '_cc(new|old)[0-9]*$'
+    `)) as unknown as { name: string }[];
+    const dropped: string[] = [];
+    for (const { name } of leftovers) {
+      try {
+        await db.execute(
+          sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.identifier('public')}.${sql.identifier(name)}`,
+        );
+        dropped.push(name);
+      } catch (err) {
+        this.winston.warn('GPS reindex: could not drop leftover index', {
+          context: 'GpsRetentionProcessor',
+          index: name,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return dropped;
+  }
+
+  private async tableSizeMiB(): Promise<number | null> {
+    try {
+      const rows = (await this.drizzleProvider.db.execute(sql`
+        SELECT round(pg_total_relation_size('public.machine_location_events') / 1048576.0, 1)::float8 AS mib
+      `)) as unknown as { mib: number }[];
+      return rows[0]?.mib ?? null;
+    } catch {
+      return null;
+    }
   }
 }
