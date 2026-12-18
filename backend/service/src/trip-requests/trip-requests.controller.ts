@@ -59,6 +59,17 @@ export class TripRequestsController {
     });
   }
 
+  /**
+   * GET /api/v1/trip-requests/changes → { version } — the admin list polls this every
+   * 30 s and refetches only when the fingerprint moves. Declared before `:id` so the
+   * literal path is not swallowed by the parameter route.
+   */
+  @Get('changes')
+  @Roles(UserRole.admin, UserRole.dispatcher)
+  async changes(@CurrentUser() user: RequestUser): Promise<{ version: string }> {
+    return { version: await this.service.changesVersion(this.requireOrg(user)) };
+  }
+
   @Get(':id')
   @Roles(UserRole.admin, UserRole.dispatcher)
   findById(@CurrentUser() user: RequestUser, @Param('id') id: string) {

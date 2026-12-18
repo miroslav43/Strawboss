@@ -130,7 +130,7 @@ export class ComandaService {
       )) as unknown as { order_counter: number }[];
       orderNo = bumped[0]?.order_counter ?? 1;
       await this.drizzleProvider.db.execute(
-        sql`UPDATE trip_requests SET comanda_order_no = ${orderNo} WHERE id = ${requestId}::uuid`,
+        sql`UPDATE trip_requests SET comanda_order_no = ${orderNo}, updated_at = NOW() WHERE id = ${requestId}::uuid`,
       );
     }
 

@@ -259,6 +259,26 @@ export class TripRequestsService {
 
   // ── Authed (admin/dispatcher) ────────────────────────────────────────────
 
+  /**
+   * Cheap change fingerprint for the admin's 30 s poll (replaces the Supabase Realtime
+   * channel, whose WAL decoding cost ~16% of all DB time on the small host and of whose
+   * nine subscriptions only trip_requests was ever published). Moves on any insert (row
+   * count, soft-deleted rows included), any edit or soft delete of a request (every
+   * writer sets updated_at — there is no trigger on trip_requests), and any change to an
+   * aux trip (trips has the set_updated_at trigger). One indexed round-trip per org.
+   */
+  async changesVersion(orgId: string): Promise<string> {
+    const rows = (await this.drizzleProvider.db.execute(sql`
+      SELECT
+        (SELECT count(*) FROM trip_requests WHERE organization_id = ${orgId}::uuid)::text AS n,
+        (SELECT max(updated_at) FROM trip_requests WHERE organization_id = ${orgId}::uuid)::text AS tr,
+        (SELECT max(updated_at) FROM trips
+          WHERE organization_id = ${orgId}::uuid AND is_auxiliary)::text AS aux
+    `)) as unknown as { n: string | null; tr: string | null; aux: string | null }[];
+    const r = rows[0];
+    return [r?.n ?? '', r?.tr ?? '', r?.aux ?? ''].join(':');
+  }
+
   async list(
     orgId: string | null,
     filters?: {
