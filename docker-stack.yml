@@ -24,7 +24,7 @@
 
 services:
   strawboss-backend:
-    image: strawboss-backend:${IMAGE_TAG:?IMAGE_TAG is required - the git short sha (./strawboss.sh prod sets it)}
+    image: strawboss-backend:${IMAGE_TAG:?IMAGE_TAG is required, the git short sha set by ./strawboss.sh prod}
     environment:
       - PORT=3001
       - LOG_ROOT=/app/logs
@@ -141,7 +141,7 @@ services:
           memory: 1G
 
   strawboss-admin:
-    image: strawboss-admin:${IMAGE_TAG:?IMAGE_TAG is required - the git short sha (./strawboss.sh prod sets it)}
+    image: strawboss-admin:${IMAGE_TAG:?IMAGE_TAG is required, the git short sha set by ./strawboss.sh prod}
     environment:
       # Next.js standalone binds process.env.HOSTNAME (Docker defaults it to the
       # container id → listens on the container IP only). Force 0.0.0.0 so the
