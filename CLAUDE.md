@@ -77,9 +77,9 @@ BullMQ + Redis. Queues: `alert-evaluation` (15 min), `reconciliation` (hourly), 
 
 An abstract `IFarmTrackService` interface in the backend is implemented by `StubFarmTrackService` for development. When the real API is available, implement `RealFarmTrackService` with the same interface — no other code changes needed.
 
-### Admin Dashboard Real-Time
+### Admin Dashboard Refresh (no Supabase Realtime)
 
-`RealtimeProvider` subscribes to Supabase Realtime channels for `trips`, `task_assignments`, and `alerts`. On any postgres change event, it invalidates the matching TanStack Query cache key. No polling.
+Admin-web does **not** use Supabase Realtime. `RealtimeProvider` (`apps/admin-web/src/lib/realtime.tsx`) polls `GET /api/v1/trip-requests/changes` every 30 s while the tab is visible (admin/dispatcher only) and invalidates the trip-request + trip lists when the returned fingerprint changes; everything else refreshes on window focus / `staleTime` and through each mutation's own invalidation. Why: the old `postgres_changes` channel made Supabase decode the whole WAL (~16% of DB time) on a small host, while only `trip_requests` was ever in the `supabase_realtime` publication. Do not re-add `supabase.channel(...)` subscriptions. `useRealtimeStatus()` now reports whether that poll reaches the server.
 
 ### Mobile Offline Sync
 

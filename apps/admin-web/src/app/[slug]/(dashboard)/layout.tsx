@@ -39,6 +39,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   // the desktop width (w-60 vs w-16) and the mobile drawer slide-in.
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [ready, setReady] = useState(false);
+  // Only admin/dispatcher may call GET /trip-requests/changes (RealtimeProvider's poll).
+  const [role, setRole] = useState<string | null>(null);
   const activeUserIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -63,6 +65,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
       // super_admin can access any org's dashboard
       if (appMeta.role === 'super_admin') {
+        setRole(appMeta.role ?? null);
         setReady(true);
         return;
       }
@@ -84,6 +87,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         return;
       }
 
+      setRole(appMeta.role ?? null);
       setReady(true);
     });
 
@@ -96,6 +100,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           queryClient.clear();
           activeUserIdRef.current = null;
           setReady(false);
+          setRole(null);
           router.replace('/login');
           return;
         }
@@ -111,6 +116,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         };
 
         if (appMeta.role === 'super_admin') {
+          setRole(appMeta.role ?? null);
           setReady(true);
           return;
         }
@@ -132,6 +138,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           return;
         }
 
+        setRole(appMeta.role ?? null);
         setReady(true);
       })();
     });
@@ -143,7 +150,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, [router, params.slug, queryClient]);
 
   return (
-    <RealtimeProvider>
+    <RealtimeProvider pollChanges={ready && (role === 'admin' || role === 'dispatcher')}>
       {!ready ? (
         <LoadingScreen />
       ) : (

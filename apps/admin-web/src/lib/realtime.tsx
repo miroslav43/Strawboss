@@ -1,11 +1,34 @@
 'use client';
-import { createContext, useContext, useEffect, useRef, useCallback, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
-import { supabase } from './supabase';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@strawboss/api';
+import { apiClient } from '@/lib/api';
 import { clientLogger } from '@/lib/client-logger';
 
-const MAX_RETRIES = 10;
+/**
+ * Live-ish refresh of the dashboard WITHOUT Supabase Realtime.
+ *
+ * WHY: the dashboard used to hold a Realtime Postgres-changes channel on nine tables.
+ * Only `trip_requests` was ever in the `supabase_realtime` publication, so eight of those
+ * subscriptions never delivered anything — yet the channel kept Supabase decoding the
+ * whole WAL for us (`realtime.list_changes`, ~16% of all database time). On the small
+ * DB host that was memory and CPU it could not spare during the 14/15/18 Dec 2026
+ * outages, when Postgres and Auth stalled and nobody could log in.
+ *
+ * NOW: admins and dispatchers poll `GET /trip-requests/changes` every 30 s while the tab
+ * is visible. It returns a tiny fingerprint; only when it moves are the request and trip
+ * lists invalidated. Everything else refreshes as before — on window focus, after
+ * `staleTime`, and through each mutation's own invalidation.
+ *
+ * The status API (`useRealtimeStatus`) is unchanged so the banner and the map's live pill
+ * keep working; it now reports whether the poll reaches the server.
+ */
+
+const POLL_MS = 30_000;
+/** Consecutive failed polls after which the banner says the connection is lost. */
+const DISCONNECTED_AFTER_FAILURES = 4;
+/** Outside the ['tripRequests'] prefix on purpose: invalidating the lists must not refetch it. */
+const CHANGES_KEY = ['tripRequestChanges'] as const;
 
 export type RealtimeStatus = 'connected' | 'reconnecting' | 'disconnected';
 
@@ -23,168 +46,72 @@ export function useRealtimeStatus() {
   return useContext(RealtimeContext);
 }
 
-export function RealtimeProvider({ children }: { children: React.ReactNode }) {
+function statusFor(failures: number): RealtimeStatus {
+  if (failures === 0) return 'connected';
+  return failures >= DISCONNECTED_AFTER_FAILURES ? 'disconnected' : 'reconnecting';
+}
+
+export function RealtimeProvider({
+  children,
+  pollChanges = false,
+}: {
+  children: React.ReactNode;
+  /** Only roles that may call GET /trip-requests/changes (admin, dispatcher) poll. */
+  pollChanges?: boolean;
+}) {
   const queryClient = useQueryClient();
-  const retryCountRef = useRef(0);
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
-  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connected');
+  const [failures, setFailures] = useState(0);
+  const failuresRef = useRef(0);
+  const lastVersionRef = useRef<string | null>(null);
 
-  const subscribe = useCallback(() => {
-    const channel = supabase
-      .channel('db-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'trips' }, (payload) => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.trips.all });
-        // A trip change also mutates the AUX read model: the Curse Aux rows join
-        // their live trip server-side, so a status change there must refresh the
-        // request list too, not just the trips list.
-        queryClient.invalidateQueries({ queryKey: queryKeys.tripRequests.all });
-        const recordId =
-          (payload.new as { id?: string } | undefined)?.id ??
-          (payload.old as { id?: string } | undefined)?.id;
-        if (recordId) {
-          queryClient.invalidateQueries({ queryKey: queryKeys.trips.detail(recordId) });
+  const { data, refetch } = useQuery({
+    queryKey: CHANGES_KEY,
+    enabled: pollChanges,
+    refetchInterval: POLL_MS,
+    refetchIntervalInBackground: false,
+    retry: false,
+    staleTime: 0,
+    queryFn: async () => {
+      try {
+        const res = await apiClient.get<{ version: string }>('/api/v1/trip-requests/changes');
+        if (failuresRef.current >= DISCONNECTED_AFTER_FAILURES) {
+          clientLogger.info('Change poll recovered', { failures: failuresRef.current });
+          // Back after an outage: anything on screen may be stale.
+          void queryClient.invalidateQueries();
         }
-      })
-      // trip_requests was never in this channel. Now that the merged Curse page
-      // is the ONLY place a new portal request surfaces, the amber intake card
-      // must appear without a refresh.
-      //
-      // Fail-safe by design: if trip_requests turns out not to be in the
-      // supabase_realtime publication, this handler is simply an inert no-op —
-      // the list still self-heals on window focus (60s staleTime +
-      // refetchOnWindowFocus) and every mutation already invalidates on success.
-      // So it cannot make anything worse.
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'trip_requests' },
-        (payload) => {
-          queryClient.invalidateQueries({ queryKey: queryKeys.tripRequests.all });
-          const recordId =
-            (payload.new as { id?: string } | undefined)?.id ??
-            (payload.old as { id?: string } | undefined)?.id;
-          if (recordId) {
-            queryClient.invalidateQueries({ queryKey: queryKeys.tripRequests.detail(recordId) });
-          }
-        },
-      )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'task_assignments' }, () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.taskAssignments.all });
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'alerts' }, () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.alerts.all });
-      })
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'parcel_daily_status' },
-        () => {
-          queryClient.invalidateQueries({ queryKey: queryKeys.parcelDailyStatus.all });
-        },
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'delivery_destinations' },
-        () => {
-          queryClient.invalidateQueries({ queryKey: queryKeys.deliveryDestinations.all });
-        },
-      )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'geofence_events' }, () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.taskAssignments.all });
-      })
-      // FW-5: invalidate machine location cache so map stays live
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'machine_locations' }, () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.location.machines() });
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'machines' }, (payload) => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.machines.all });
-        const recordId =
-          (payload.new as { id?: string } | undefined)?.id ??
-          (payload.old as { id?: string } | undefined)?.id;
-        if (recordId) {
-          queryClient.invalidateQueries({ queryKey: queryKeys.machines.detail(recordId) });
-        }
-      })
-      // Fuel tab sync: a mobile refuel (synced via /sync/push) or another
-      // admin session's add/edit/delete must show up live on both the
-      // machine-detail fuel card and the global fuel-logs page — `.all` is
-      // the ['fuelLogs'] prefix, so it invalidates every filtered variant.
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'fuel_logs' }, () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.fuelLogs.all });
-      })
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          if (retryCountRef.current > 0) {
-            clientLogger.info('Supabase Realtime reconnected', {
-              channel: 'db-changes',
-              retriesUsed: retryCountRef.current,
-            });
-            queryClient.invalidateQueries();
-          }
-          retryCountRef.current = 0;
-          setRealtimeStatus('connected');
-          return;
-        }
-
-        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          clientLogger.warn('Supabase Realtime subscription issue', {
-            channel: 'db-changes',
-            status,
-            retryCount: retryCountRef.current,
+        failuresRef.current = 0;
+        setFailures(0);
+        return res;
+      } catch (err) {
+        failuresRef.current += 1;
+        setFailures(failuresRef.current);
+        if (failuresRef.current === DISCONNECTED_AFTER_FAILURES) {
+          clientLogger.warn('Change poll failing', {
+            failures: failuresRef.current,
+            error: err instanceof Error ? err.message : String(err),
           });
-
-          supabase.removeChannel(channel);
-          channelRef.current = null;
-
-          if (retryCountRef.current >= MAX_RETRIES) {
-            clientLogger.error(
-              `Supabase Realtime: giving up after ${MAX_RETRIES} reconnect attempts`,
-            );
-            setRealtimeStatus('disconnected');
-            return;
-          }
-
-          setRealtimeStatus('reconnecting');
-          const delay = Math.min(1000 * Math.pow(2, retryCountRef.current), 30000);
-          retryCountRef.current += 1;
-
-          reconnectTimerRef.current = setTimeout(() => {
-            channelRef.current = subscribe();
-          }, delay);
         }
-      });
+        throw err;
+      }
+    },
+  });
 
-    channelRef.current = channel;
-    return channel;
-  }, [queryClient]);
+  const version = data?.version;
+  useEffect(() => {
+    if (version === undefined) return;
+    if (lastVersionRef.current !== null && lastVersionRef.current !== version) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tripRequests.all });
+      // Aux rows join their live trip: a trip status change moves the fingerprint too.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.trips.all });
+    }
+    lastVersionRef.current = version;
+  }, [version, queryClient]);
 
   const reconnect = useCallback(() => {
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-    if (channelRef.current) {
-      supabase.removeChannel(channelRef.current);
-      channelRef.current = null;
-    }
-    retryCountRef.current = 0;
-    setRealtimeStatus('reconnecting');
-    channelRef.current = subscribe();
-  }, [subscribe]);
+    void refetch();
+  }, [refetch]);
 
-  useEffect(() => {
-    channelRef.current = subscribe();
-
-    return () => {
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      if (channelRef.current) {
-        supabase.removeChannel(channelRef.current);
-        channelRef.current = null;
-      }
-    };
-  }, [subscribe]);
+  const realtimeStatus: RealtimeStatus = pollChanges ? statusFor(failures) : 'connected';
 
   return (
     <RealtimeContext.Provider value={{ realtimeStatus, reconnect }}>
